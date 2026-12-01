@@ -1,0 +1,32 @@
+{
+  "name": "workshop-registration-coordinator",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Hệ thống điều phối đăng ký workshop có giới hạn chỗ (Đề tài 08)",
+  "scripts": {
+    "dev": "concurrently -k -n SERVER,CLIENT -c cyan,green \"node --no-warnings=ExperimentalWarning --watch server/index.js\" \"vite\"",
+    "server": "node --no-warnings=ExperimentalWarning server/index.js",
+    "build": "vite build",
+    "start": "cross-env NODE_ENV=production node --no-warnings=ExperimentalWarning server/index.js",
+    "seed": "node --no-warnings=ExperimentalWarning server/seed-cli.js",
+    "test": "node --no-warnings=ExperimentalWarning --test tests/*.test.js"
+  },
+  "dependencies": {
+    "express": "^4.21.2",
+    "lucide-react": "^0.468.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "react-router-dom": "^6.28.0"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.0.9",
+    "@types/react": "^18.3.12",
+    "@types/react-dom": "^18.3.1",
+    "@vitejs/plugin-react": "^4.3.4",
+    "concurrently": "^9.1.2",
+    "cross-env": "^7.0.3",
+    "tailwindcss": "^4.0.9",
+    "vite": "^6.1.0"
+  }
+}
