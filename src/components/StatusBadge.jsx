@@ -60,6 +60,8 @@ export function StatusBadge({ status, waitlistNo = null, size = 'sm' }) {
 }
 
 const PHASE_STYLES = {
+  DRAFT: 'bg-slate-100 text-slate-700 ring-slate-500/20',
+  CANCELLED: 'bg-rose-50 text-rose-700 ring-rose-600/20',
   OPEN: 'bg-emerald-50 text-emerald-700 ring-emerald-600/20',
   UPCOMING: 'bg-sky-50 text-sky-700 ring-sky-600/20',
   CLOSED: 'bg-amber-50 text-amber-700 ring-amber-600/20',

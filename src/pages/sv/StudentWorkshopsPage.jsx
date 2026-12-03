@@ -61,6 +61,7 @@ export function StudentWorkshopsPage() {
   const [search, setSearch] = useState('');
   const [filterMode, setFilterMode] = useState('ALL');
   const [selectedSeat, setSelectedSeat] = useState(null); // { index, label }
+  const [actionError, setActionError] = useState('');
 
   const workshopIdParam = searchParams.get('workshop');
   const sessionIdParam = searchParams.get('session');
@@ -80,13 +81,32 @@ export function StudentWorkshopsPage() {
     [showToast]
   );
 
+  const goToCatalog = () => {
+    setSelectedSeat(null);
+    setActionError('');
+    setSearchParams({});
+  };
+
+  const goToWorkshop = (workshopId) => {
+    setSelectedSeat(null);
+    setActionError('');
+    setSearchParams({ workshop: String(workshopId) });
+  };
+
+  const goToSession = (workshopId, sessionId) => {
+    setSelectedSeat(null);
+    setActionError('');
+    setSearchParams({ workshop: String(workshopId), session: String(sessionId) });
+  };
+
   useEffect(() => {
     void loadWorkshops();
+    const pollMs = sessionIdParam ? 4_000 : 12_000;
     const timer = setInterval(() => {
       void loadWorkshops(true);
-    }, 12_000);
+    }, pollMs);
     return () => clearInterval(timer);
-  }, [loadWorkshops]);
+  }, [loadWorkshops, sessionIdParam]);
 
   const selectedWorkshop = useMemo(
     () =>
@@ -107,22 +127,6 @@ export function StudentWorkshopsPage() {
 
   // Step resolution: 1 = Catalog, 2 = Session Showtimes, 3 = Cinema Seat Booking
   const currentStep = selectedSession ? 3 : selectedWorkshop ? 2 : 1;
-
-  const goToCatalog = () => {
-    setSelectedSeat(null);
-    setSearchParams({});
-  };
-
-  const goToWorkshop = (workshopId) => {
-    setSelectedSeat(null);
-    setSearchParams({ workshop: String(workshopId) });
-  };
-
-  const goToSession = (workshopId, sessionId) => {
-    setSelectedSeat(null);
-    setSearchParams({ workshop: String(workshopId), session: String(sessionId) });
-  };
-
   const activeInvites = useMemo(() => {
     const list = [];
     for (const ws of workshops) {
@@ -167,8 +171,9 @@ export function StudentWorkshopsPage() {
     });
   }, [workshops, search, filterMode]);
 
-  const handleRegister = async (sessionId, capacity) => {
+  const handleRegister = async (sessionId, capacity, seatCols) => {
     setBusySessionId(sessionId);
+    setActionError('');
     try {
       const res = await apiFetch(`/api/sessions/${sessionId}/register`, {
         method: 'POST',
@@ -176,7 +181,7 @@ export function StudentWorkshopsPage() {
       });
       setSelectedSeat(null);
       const assignedLabel = res.registration.seat_no
-        ? formatSeatLabel(res.registration.seat_no, capacity)
+        ? formatSeatLabel(res.registration.seat_no, capacity, seatCols)
         : null;
       showToast(
         res.registration.status === 'CONFIRMED'
@@ -185,6 +190,8 @@ export function StudentWorkshopsPage() {
       );
       await Promise.all([loadWorkshops(true), refreshNotifications()]);
     } catch (err) {
+      setSelectedSeat(null);
+      setActionError(err.message);
       showToast(err.message, 'error');
       await loadWorkshops(true);
     } finally {
@@ -192,13 +199,20 @@ export function StudentWorkshopsPage() {
     }
   };
 
-  const handleConfirmInvite = async (regId, sessionId) => {
+  const handleConfirmInvite = async (reg, sessionId) => {
     setBusySessionId(sessionId);
+    setActionError('');
     try {
-      await apiFetch(`/api/registrations/${regId}/confirm`, { method: 'POST' });
+      const seatNo = selectedSeat ? selectedSeat.index + 1 : reg.seat_no;
+      await apiFetch(`/api/registrations/${reg.id}/confirm`, {
+        method: 'POST',
+        body: seatNo ? { seat_no: seatNo } : {},
+      });
+      setSelectedSeat(null);
       showToast('Đã xác nhận chỗ tham dự.');
       await Promise.all([loadWorkshops(true), refreshNotifications()]);
     } catch (err) {
+      setActionError(err.message);
       showToast(err.message, 'error');
       await loadWorkshops(true);
     } finally {
@@ -330,6 +344,7 @@ export function StudentWorkshopsPage() {
               <Search className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
               <input
                 type="text"
+                maxLength={100}
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
                 placeholder="Tìm workshop, diễn giả, địa điểm..."
@@ -553,14 +568,21 @@ export function StudentWorkshopsPage() {
             selectedSession.remaining_seats > 0 &&
             selectedSession.waitlisted_count === 0 &&
             !isActiveReg;
+          const canSelectSeat = canDirectSeat || myReg?.status === 'INVITED';
           const occupiedSeats =
             selectedSession.confirmed_count +
             selectedSession.attended_count +
             selectedSession.no_show_count;
           const hasStarted =
             new Date(selectedSession.start_at).getTime() <= Date.now();
+          const studentCapacity =
+            selectedSession.student_capacity ?? selectedSession.capacity;
           const mySeatLabel = myReg?.seat_no
-            ? formatSeatLabel(myReg.seat_no, selectedSession.capacity)
+            ? formatSeatLabel(
+                myReg.seat_no,
+                selectedSession.capacity,
+                selectedSession.seat_cols
+              )
             : null;
 
           return (
@@ -581,9 +603,12 @@ export function StudentWorkshopsPage() {
                             : 'text-amber-700'
                         }
                       >
-                        {selectedSession.remaining_seats}/{selectedSession.capacity}
+                        {selectedSession.remaining_seats}/{studentCapacity}
                       </strong>{' '}
-                      chỗ
+                      chỗ SV
+                      {selectedSession.guest_count > 0
+                        ? ` · ${selectedSession.guest_count} khách mời`
+                        : ''}
                       {selectedSession.waitlisted_count > 0
                         ? ` · ${selectedSession.waitlisted_count} đang chờ`
                         : ''}
@@ -597,16 +622,19 @@ export function StudentWorkshopsPage() {
 
                 <SeatMap
                   capacity={selectedSession.capacity}
+                  seatCols={selectedSession.seat_cols}
                   confirmedCount={occupiedSeats}
                   invitedCount={selectedSession.invited_count}
                   occupiedSeats={selectedSession.occupied_seats || null}
+                  guestSeats={selectedSession.guest_seats || null}
                   myStatus={myReg?.status || null}
                   mySeatNo={myReg?.seat_no || null}
                   selectedSeatIndex={selectedSeat?.index ?? null}
-                  interactiveAvailable={canDirectSeat}
-                  onSelectSeat={(index, meta) =>
-                    setSelectedSeat({ index, label: meta.label })
-                  }
+                  interactiveAvailable={canSelectSeat}
+                  onSelectSeat={(index, meta) => {
+                    setActionError('');
+                    setSelectedSeat({ index, label: meta.label });
+                  }}
                 />
               </div>
 
@@ -660,8 +688,13 @@ export function StudentWorkshopsPage() {
                               : 'text-amber-700'
                           }
                         >
-                          {selectedSession.remaining_seats}/{selectedSession.capacity} chỗ
+                          {selectedSession.remaining_seats}/{studentCapacity} chỗ SV
                         </strong>
+                        {selectedSession.guest_count > 0 && (
+                          <span className="text-slate-500">
+                            · {selectedSession.guest_count} khách mời
+                          </span>
+                        )}
                         {selectedSession.waitlisted_count > 0 && (
                           <span className="text-indigo-600">
                             · {selectedSession.waitlisted_count} chờ
@@ -673,6 +706,15 @@ export function StudentWorkshopsPage() {
 
                   {/* Ticket Slot Summary */}
                   <div className="space-y-4 px-6 py-5">
+                    {actionError && (
+                      <div
+                        role="alert"
+                        className="flex items-start gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs font-medium text-rose-700"
+                      >
+                        <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+                        <span>{actionError}</span>
+                      </div>
+                    )}
                     <div className="flex items-center justify-between rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 text-xs">
                       <span className="inline-flex items-center gap-2 font-medium text-slate-600">
                         <Ticket className="h-4 w-4 text-indigo-600" />
@@ -688,6 +730,8 @@ export function StudentWorkshopsPage() {
                         {isActiveReg
                           ? myReg.status === 'WAITLISTED'
                             ? `#${myReg.waitlist_no}`
+                            : myReg.status === 'INVITED' && selectedSeat
+                            ? `Ghế ${selectedSeat.label} (mới)`
                             : mySeatLabel
                             ? `Ghế ${mySeatLabel}`
                             : 'Đã có chỗ'
@@ -710,12 +754,15 @@ export function StudentWorkshopsPage() {
                             onExpire={() => loadWorkshops(true)}
                           />
                         </div>
+                        <p className="text-[11px] text-slate-500">
+                          Bạn có thể chọn bất kỳ ghế trống nào trên sơ đồ hoặc xác nhận ngay ghế đang giữ.
+                        </p>
                         <div className="flex gap-2">
                           <button
                             type="button"
                             disabled={busySessionId === selectedSession.id}
                             onClick={() =>
-                              handleConfirmInvite(myReg.id, selectedSession.id)
+                              handleConfirmInvite(myReg, selectedSession.id)
                             }
                             className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-2.5 text-xs font-semibold text-white transition hover:bg-emerald-700 disabled:opacity-50"
                           >
@@ -766,7 +813,8 @@ export function StudentWorkshopsPage() {
                         onClick={() =>
                           handleRegister(
                             selectedSession.id,
-                            selectedSession.capacity
+                            selectedSession.capacity,
+                            selectedSession.seat_cols
                           )
                         }
                         className={`w-full rounded-xl px-4 py-3 text-xs font-semibold text-white transition disabled:opacity-50 ${

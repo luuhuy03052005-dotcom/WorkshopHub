@@ -9,9 +9,12 @@ import {
 } from './auth.js';
 import {
   AppError,
+  addGuestSeat,
   cancelRegistration,
   confirmInvite,
+  createLocation,
   createSession,
+  createSessionType,
   createWorkshop,
   declineInvite,
   deleteSession,
@@ -19,12 +22,21 @@ import {
   finalizeSessionAttendance,
   getAllSessionsStatistics,
   getSessionDetailForBtc,
+  getSessionSeats,
+  inviteByEmail,
+  linkPendingEmailInvitationsForUser,
+  listLocations,
   listMyRegistrations,
+  listSessionTypes,
   listWorkshopsWithSessions,
   markAttendance,
   registerForSession,
+  removeGuestSeat,
+  suggestStudentsForInvite,
   sweepAllAutomations,
+  updateLocation,
   updateSession,
+  updateSessionType,
   updateWorkshop,
 } from './services/workshopService.js';
 
@@ -48,19 +60,30 @@ export function createApp({ db, getNow = () => new Date() }) {
     res.json({ ok: true, server_time: getNow().toISOString() });
   });
 
+  const EMAIL_REGEX = /^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/;
+  const FULL_NAME_LETTER_REGEX = /\p{L}/u;
+  const FULL_NAME_ALLOWED_REGEX = /^[\p{L}\s'.-]+$/u;
+  const STUDENT_CODE_REGEX = /^[A-Za-z0-9_-]{4,20}$/;
+
   app.post(
     '/api/auth/login',
     asyncHandler(async (req, res) => {
       const { email, password } = req.body || {};
-      if (!email || !password) {
+      const cleanEmail = email !== undefined && email !== null ? String(email).trim() : '';
+      const rawPassword = password !== undefined && password !== null ? String(password) : '';
+
+      if (!cleanEmail || !rawPassword) {
         throw new AppError(400, 'MISSING_CREDENTIALS', 'Vui lòng nhập email và mật khẩu.');
+      }
+      if (!EMAIL_REGEX.test(cleanEmail) || cleanEmail.includes('..') || cleanEmail.length > 254) {
+        throw new AppError(400, 'INVALID_EMAIL', 'Địa chỉ email không đúng định dạng.');
       }
 
       const user = db
         .prepare('SELECT * FROM users WHERE email = ?')
-        .get(String(email).trim());
+        .get(cleanEmail);
 
-      if (!user || !verifyPassword(String(password), user.password_hash)) {
+      if (!user || !verifyPassword(rawPassword, user.password_hash)) {
         throw new AppError(401, 'INVALID_CREDENTIALS', 'Email hoặc mật khẩu không chính xác.');
       }
 
@@ -90,22 +113,63 @@ export function createApp({ db, getNow = () => new Date() }) {
     '/api/auth/register',
     asyncHandler(async (req, res) => {
       const { full_name, email, password, student_code } = req.body || {};
+      const cleanName =
+        full_name !== undefined && full_name !== null
+          ? String(full_name).trim().replace(/\s+/g, ' ')
+          : '';
+      const normalizedEmail =
+        email !== undefined && email !== null ? String(email).trim().toLowerCase() : '';
+      const rawPassword = password !== undefined && password !== null ? String(password) : '';
+      const cleanCode =
+        student_code !== undefined && student_code !== null
+          ? String(student_code).trim().toUpperCase()
+          : '';
 
-      if (!full_name || !String(full_name).trim()) {
-        throw new AppError(400, 'INVALID_NAME', 'Vui lòng nhập họ và tên.');
+      if (
+        !cleanName ||
+        cleanName.length < 2 ||
+        cleanName.length > 100 ||
+        !FULL_NAME_LETTER_REGEX.test(cleanName) ||
+        !FULL_NAME_ALLOWED_REGEX.test(cleanName)
+      ) {
+        throw new AppError(
+          400,
+          'INVALID_NAME',
+          'Họ và tên phải từ 2–100 ký tự, chỉ gồm chữ cái và khoảng trắng (không chứa số hoặc ký tự đặc biệt).'
+        );
       }
-      if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(email).trim())) {
+      if (
+        !cleanCode ||
+        !STUDENT_CODE_REGEX.test(cleanCode) ||
+        !/\d/.test(cleanCode)
+      ) {
+        throw new AppError(
+          400,
+          'INVALID_STUDENT_CODE',
+          'Mã số sinh viên phải gồm 4–20 ký tự chữ/số và có ít nhất 1 chữ số (VD: SE000000).'
+        );
+      }
+      if (
+        !normalizedEmail ||
+        normalizedEmail.length > 254 ||
+        normalizedEmail.includes('..') ||
+        !EMAIL_REGEX.test(normalizedEmail)
+      ) {
         throw new AppError(400, 'INVALID_EMAIL', 'Địa chỉ email không hợp lệ.');
       }
-      if (!password || String(password).length < 6) {
+      if (
+        !rawPassword ||
+        rawPassword.length < 6 ||
+        rawPassword.length > 128 ||
+        /\s/.test(rawPassword)
+      ) {
         throw new AppError(
           400,
           'WEAK_PASSWORD',
-          'Mật khẩu phải có ít nhất 6 ký tự.'
+          'Mật khẩu phải từ 6–128 ký tự và không chứa khoảng trắng.'
         );
       }
 
-      const normalizedEmail = String(email).trim().toLowerCase();
       const existing = db
         .prepare('SELECT id FROM users WHERE email = ?')
         .get(normalizedEmail);
@@ -114,9 +178,7 @@ export function createApp({ db, getNow = () => new Date() }) {
       }
 
       const nowIso = getNow().toISOString();
-      const hash = hashPassword(String(password));
-      const cleanName = String(full_name).trim();
-      const cleanCode = student_code ? String(student_code).trim() : null;
+      const hash = hashPassword(rawPassword);
 
       const result = db
         .prepare(
@@ -126,6 +188,11 @@ export function createApp({ db, getNow = () => new Date() }) {
         .run(cleanName, normalizedEmail, hash, cleanCode, nowIso);
 
       const userId = Number(result.lastInsertRowid);
+      await linkPendingEmailInvitationsForUser(db, {
+        userId,
+        email: normalizedEmail,
+        now: getNow(),
+      });
       const token = signToken({
         sub: userId,
         email: normalizedEmail,
@@ -166,6 +233,84 @@ export function createApp({ db, getNow = () => new Date() }) {
   );
 
   app.get(
+    '/api/session-types',
+    requireAuth,
+    asyncHandler(async (req, res) => {
+      const includeInactive = req.user.role === 'BTC' && req.query.all === '1';
+      res.json({ session_types: listSessionTypes(db, { includeInactive }) });
+    })
+  );
+
+  app.post(
+    '/api/session-types',
+    requireAuth,
+    requireRole('BTC'),
+    asyncHandler(async (req, res) => {
+      const created = createSessionType(db, { name: req.body?.name });
+      res.status(201).json({ session_type: created });
+    })
+  );
+
+  app.patch(
+    '/api/session-types/:id',
+    requireAuth,
+    requireRole('BTC'),
+    asyncHandler(async (req, res) => {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id) || id <= 0) {
+        throw new AppError(400, 'INVALID_ID', 'Mã loại ca không hợp lệ.');
+      }
+      const updated = updateSessionType(db, {
+        id,
+        name: req.body?.name,
+        active: req.body?.active,
+      });
+      res.json({ session_type: updated });
+    })
+  );
+
+  app.get(
+    '/api/locations',
+    requireAuth,
+    asyncHandler(async (req, res) => {
+      const includeInactive = req.user.role === 'BTC' && req.query.all === '1';
+      res.json({ locations: listLocations(db, { includeInactive }) });
+    })
+  );
+
+  app.post(
+    '/api/locations',
+    requireAuth,
+    requireRole('BTC'),
+    asyncHandler(async (req, res) => {
+      const created = createLocation(db, {
+        name: req.body?.name,
+        capacity_hint: req.body?.capacity_hint,
+      });
+      res.status(201).json({ location: created });
+    })
+  );
+
+  app.patch(
+    '/api/locations/:id',
+    requireAuth,
+    requireRole('BTC'),
+    asyncHandler(async (req, res) => {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id) || id <= 0) {
+        throw new AppError(400, 'INVALID_ID', 'Mã địa điểm không hợp lệ.');
+      }
+      const updated = updateLocation(db, {
+        id,
+        name: req.body?.name,
+        capacity_hint: req.body?.capacity_hint,
+        active: req.body?.active,
+      });
+      res.json({ location: updated });
+    })
+  );
+
+  app.get(
     '/api/workshops',
     requireAuth,
     asyncHandler(async (req, res) => {
@@ -174,6 +319,23 @@ export function createApp({ db, getNow = () => new Date() }) {
         now: getNow(),
       });
       res.json({ workshops, server_time: getNow().toISOString() });
+    })
+  );
+
+  app.get(
+    '/api/sessions/:sessionId/seats',
+    requireAuth,
+    asyncHandler(async (req, res) => {
+      const sessionId = Number(req.params.sessionId);
+      if (!Number.isInteger(sessionId) || sessionId <= 0) {
+        throw new AppError(400, 'INVALID_SESSION_ID', 'Mã ca không hợp lệ.');
+      }
+      const result = await getSessionSeats(db, {
+        sessionId,
+        userId: req.user.id,
+        now: getNow(),
+      });
+      res.json({ ...result, server_time: getNow().toISOString() });
     })
   );
 
@@ -250,9 +412,13 @@ export function createApp({ db, getNow = () => new Date() }) {
       if (!Number.isInteger(registrationId) || registrationId <= 0) {
         throw new AppError(400, 'INVALID_REGISTRATION_ID', 'Mã đăng ký không hợp lệ.');
       }
+      const rawSeat = req.body?.seat_no;
+      const seatNo =
+        rawSeat !== undefined && rawSeat !== null ? Number(rawSeat) : null;
       const result = await confirmInvite(db, {
         registrationId,
         userId: req.user.id,
+        seatNo,
         now: getNow(),
       });
       res.json(result);
@@ -282,12 +448,13 @@ export function createApp({ db, getNow = () => new Date() }) {
     requireAuth,
     requireRole('BTC'),
     asyncHandler(async (req, res) => {
-      const { title, description, speaker, sessions } = req.body || {};
+      const { title, description, speaker, status, sessions } = req.body || {};
       const created = createWorkshop(db, {
         actorId: req.user.id,
         title,
         description,
         speaker,
+        status,
         sessions,
         now: getNow(),
       });
@@ -304,12 +471,13 @@ export function createApp({ db, getNow = () => new Date() }) {
       if (!Number.isInteger(workshopId) || workshopId <= 0) {
         throw new AppError(400, 'INVALID_WORKSHOP_ID', 'Mã workshop không hợp lệ.');
       }
-      const { title, description, speaker } = req.body || {};
+      const { title, description, speaker, status } = req.body || {};
       const updated = updateWorkshop(db, {
         workshopId,
         title,
         description,
         speaker,
+        status,
         now: getNow(),
       });
       res.json({ workshop: updated });
@@ -325,7 +493,7 @@ export function createApp({ db, getNow = () => new Date() }) {
       if (!Number.isInteger(workshopId) || workshopId <= 0) {
         throw new AppError(400, 'INVALID_WORKSHOP_ID', 'Mã workshop không hợp lệ.');
       }
-      const result = deleteWorkshop(db, { workshopId });
+      const result = deleteWorkshop(db, { workshopId, now: getNow() });
       res.json(result);
     })
   );
@@ -339,7 +507,7 @@ export function createApp({ db, getNow = () => new Date() }) {
       if (!Number.isInteger(sessionId) || sessionId <= 0) {
         throw new AppError(400, 'INVALID_SESSION_ID', 'Mã ca không hợp lệ.');
       }
-      const result = await deleteSession(db, { sessionId });
+      const result = await deleteSession(db, { sessionId, now: getNow() });
       res.json(result);
     })
   );
@@ -395,6 +563,83 @@ export function createApp({ db, getNow = () => new Date() }) {
         now: getNow(),
       });
       res.json({ ...detail, server_time: getNow().toISOString() });
+    })
+  );
+
+  app.get(
+    '/api/btc/users/suggest',
+    requireAuth,
+    requireRole('BTC'),
+    asyncHandler(async (req, res) => {
+      const q = req.query.q || '';
+      const sessionId = req.query.sessionId ? Number(req.query.sessionId) : null;
+      const students = suggestStudentsForInvite(db, {
+        query: q,
+        sessionId: Number.isInteger(sessionId) && sessionId > 0 ? sessionId : null,
+      });
+      res.json({ students });
+    })
+  );
+
+  app.post(
+    '/api/btc/sessions/:sessionId/invite-email',
+    requireAuth,
+    requireRole('BTC'),
+    asyncHandler(async (req, res) => {
+      const sessionId = Number(req.params.sessionId);
+      if (!Number.isInteger(sessionId) || sessionId <= 0) {
+        throw new AppError(400, 'INVALID_SESSION_ID', 'Mã ca không hợp lệ.');
+      }
+      const result = await inviteByEmail(db, {
+        sessionId,
+        email: req.body?.email,
+        actorId: req.user.id,
+        now: getNow(),
+      });
+      res.status(201).json(result);
+    })
+  );
+
+  app.post(
+    '/api/btc/sessions/:sessionId/guest-seats',
+    requireAuth,
+    requireRole('BTC'),
+    asyncHandler(async (req, res) => {
+      const sessionId = Number(req.params.sessionId);
+      if (!Number.isInteger(sessionId) || sessionId <= 0) {
+        throw new AppError(400, 'INVALID_SESSION_ID', 'Mã ca không hợp lệ.');
+      }
+      const guestSeat = await addGuestSeat(db, {
+        sessionId,
+        seatNo: req.body?.seat_no,
+        guestName: req.body?.guest_name,
+        note: req.body?.note,
+        actorId: req.user.id,
+        now: getNow(),
+      });
+      res.status(201).json({ guest_seat: guestSeat });
+    })
+  );
+
+  app.delete(
+    '/api/btc/sessions/:sessionId/guest-seats/:seatNo',
+    requireAuth,
+    requireRole('BTC'),
+    asyncHandler(async (req, res) => {
+      const sessionId = Number(req.params.sessionId);
+      const seatNo = Number(req.params.seatNo);
+      if (!Number.isInteger(sessionId) || sessionId <= 0) {
+        throw new AppError(400, 'INVALID_SESSION_ID', 'Mã ca không hợp lệ.');
+      }
+      if (!Number.isInteger(seatNo) || seatNo <= 0) {
+        throw new AppError(400, 'INVALID_SEAT', 'Số ghế không hợp lệ.');
+      }
+      const result = await removeGuestSeat(db, {
+        sessionId,
+        seatNo,
+        now: getNow(),
+      });
+      res.json(result);
     })
   );
 
@@ -516,6 +761,12 @@ export function createApp({ db, getNow = () => new Date() }) {
     }
 
     const msg = String(err?.message || '');
+    if (msg.includes('uq_session_seat_active')) {
+      return res.status(409).json({
+        error: 'SEAT_TAKEN',
+        message: 'Ghế đã có người chọn.',
+      });
+    }
     if (msg.includes('idx_reg_active_user_session') || msg.includes('UNIQUE constraint failed')) {
       return res.status(409).json({
         error: 'ALREADY_REGISTERED',

@@ -3,6 +3,34 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { hashPassword } from './auth.js';
 
+export const DEFAULT_SESSION_TYPES = [
+  'Ca 1 — Sáng Thứ Bảy',
+  'Ca 2 — Chiều Thứ Bảy',
+  'Ca 1 — Sáng Chủ Nhật',
+  'Ca 2 — Chiều Thứ Ba',
+  'Ca 1 — Chiều Thứ Sáu',
+  'Ca Sáng (08:30 – 11:00)',
+  'Ca Chiều (14:00 – 16:30)',
+];
+
+export const DEFAULT_LOCATIONS = [
+  { name: 'Phòng Lab B1-302, Tòa B1', capacity_hint: 24 },
+  { name: 'Hội trường A2-105, Tòa A2', capacity_hint: 40 },
+  { name: 'Phòng Seminar C4-201', capacity_hint: 30 },
+  { name: 'Phòng Hội thảo D1-101', capacity_hint: 25 },
+  { name: 'Phòng Lab B1-405', capacity_hint: 24 },
+  { name: 'Phòng B1-201', capacity_hint: 20 },
+];
+
+export function getDefaultGridCols(capacity) {
+  const cap = Number(capacity) || 20;
+  if (cap <= 4) return cap;
+  if (cap <= 9) return 3;
+  if (cap <= 16) return 4;
+  if (cap <= 30) return 6;
+  return 8;
+}
+
 export function createDatabase(dbPath) {
   const resolvedPath =
     dbPath || path.resolve(process.cwd(), 'data', 'workshop.db');
@@ -36,11 +64,25 @@ export function initSchema(db) {
       created_at TEXT NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS session_types (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL UNIQUE,
+      active INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1))
+    );
+
+    CREATE TABLE IF NOT EXISTS locations (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL UNIQUE,
+      capacity_hint INTEGER,
+      active INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1))
+    );
+
     CREATE TABLE IF NOT EXISTS workshops (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       title TEXT NOT NULL,
       description TEXT NOT NULL,
       speaker TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'PUBLISHED' CHECK (status IN ('DRAFT', 'PUBLISHED', 'CANCELLED')),
       created_by INTEGER NOT NULL REFERENCES users(id),
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
@@ -56,11 +98,38 @@ export function initSchema(db) {
       reg_close_at TEXT NOT NULL,
       location TEXT NOT NULL,
       capacity INTEGER NOT NULL CHECK (capacity > 0),
+      seat_rows INTEGER NOT NULL DEFAULT 4,
+      seat_cols INTEGER NOT NULL DEFAULT 6,
       invite_window_minutes INTEGER NOT NULL DEFAULT 1440 CHECK (invite_window_minutes > 0),
       attendance_finalized INTEGER NOT NULL DEFAULT 0 CHECK (attendance_finalized IN (0, 1)),
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS guest_seats (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+      seat_no INTEGER NOT NULL,
+      guest_name TEXT NOT NULL,
+      note TEXT,
+      created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      created_at TEXT NOT NULL,
+      UNIQUE(session_id, seat_no)
+    );
+
+    CREATE TABLE IF NOT EXISTS email_invitations (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+      email TEXT NOT NULL COLLATE NOCASE,
+      user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      registration_id INTEGER REFERENCES registrations(id) ON DELETE SET NULL,
+      status TEXT NOT NULL DEFAULT 'SENT' CHECK (status IN ('SENT', 'ACCEPTED', 'EXPIRED')),
+      invited_by INTEGER NOT NULL REFERENCES users(id),
+      created_at TEXT NOT NULL
+    );
+
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_email_invite_session_email
+      ON email_invitations(session_id, email);
 
     CREATE TABLE IF NOT EXISTS registrations (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -91,6 +160,11 @@ export function initSchema(db) {
     CREATE UNIQUE INDEX IF NOT EXISTS idx_reg_active_user_session
       ON registrations(user_id, session_id)
       WHERE status IN ('WAITLISTED', 'INVITED', 'CONFIRMED', 'ATTENDED', 'NO_SHOW');
+
+    CREATE UNIQUE INDEX IF NOT EXISTS uq_session_seat_active
+      ON registrations(session_id, seat_no)
+      WHERE status IN ('CONFIRMED', 'INVITED', 'ATTENDED', 'NO_SHOW')
+        AND seat_no IS NOT NULL;
 
     CREATE INDEX IF NOT EXISTS idx_reg_session_status
       ON registrations(session_id, status, waitlist_no);
@@ -143,63 +217,28 @@ export function initSchema(db) {
 
     CREATE INDEX IF NOT EXISTS idx_notifications_user_created
       ON notifications(user_id, is_read, created_at DESC);
-
-    CREATE TRIGGER IF NOT EXISTS trg_br01_insert_capacity
-    BEFORE INSERT ON registrations
-    WHEN NEW.status IN ('CONFIRMED', 'INVITED', 'ATTENDED', 'NO_SHOW')
-    BEGIN
-      SELECT CASE
-        WHEN (
-          SELECT COUNT(*)
-          FROM registrations
-          WHERE session_id = NEW.session_id
-            AND status IN ('CONFIRMED', 'INVITED', 'ATTENDED', 'NO_SHOW')
-        ) >= (
-          SELECT capacity FROM sessions WHERE id = NEW.session_id
-        )
-        THEN RAISE(ABORT, 'OVER_CAPACITY')
-      END;
-    END;
-
-    CREATE TRIGGER IF NOT EXISTS trg_br01_update_capacity
-    BEFORE UPDATE OF status ON registrations
-    WHEN NEW.status IN ('CONFIRMED', 'INVITED', 'ATTENDED', 'NO_SHOW')
-      AND OLD.status NOT IN ('CONFIRMED', 'INVITED', 'ATTENDED', 'NO_SHOW')
-    BEGIN
-      SELECT CASE
-        WHEN (
-          SELECT COUNT(*)
-          FROM registrations
-          WHERE session_id = NEW.session_id
-            AND status IN ('CONFIRMED', 'INVITED', 'ATTENDED', 'NO_SHOW')
-        ) >= (
-          SELECT capacity FROM sessions WHERE id = NEW.session_id
-        )
-        THEN RAISE(ABORT, 'OVER_CAPACITY')
-      END;
-    END;
-
-    CREATE TRIGGER IF NOT EXISTS trg_br08_reduce_capacity
-    BEFORE UPDATE OF capacity ON sessions
-    WHEN NEW.capacity < OLD.capacity
-    BEGIN
-      SELECT CASE
-        WHEN NEW.capacity < (
-          SELECT COUNT(*)
-          FROM registrations
-          WHERE session_id = NEW.id
-            AND status IN ('CONFIRMED', 'INVITED', 'ATTENDED', 'NO_SHOW')
-        )
-        THEN RAISE(ABORT, 'CAPACITY_BELOW_OCCUPIED')
-      END;
-    END;
   `);
+
+  // Safe migrations for existing databases
+  const wsCols = db.prepare(`PRAGMA table_info(workshops)`).all();
+  if (!wsCols.some((c) => c.name === 'status')) {
+    db.exec(`ALTER TABLE workshops ADD COLUMN status TEXT NOT NULL DEFAULT 'PUBLISHED';`);
+  }
+
+  const sessCols = db.prepare(`PRAGMA table_info(sessions)`).all();
+  if (!sessCols.some((c) => c.name === 'seat_rows')) {
+    db.exec(`ALTER TABLE sessions ADD COLUMN seat_rows INTEGER NOT NULL DEFAULT 4;`);
+  }
+  if (!sessCols.some((c) => c.name === 'seat_cols')) {
+    db.exec(`ALTER TABLE sessions ADD COLUMN seat_cols INTEGER NOT NULL DEFAULT 6;`);
+  }
 
   const regCols = db.prepare(`PRAGMA table_info(registrations)`).all();
   if (!regCols.some((c) => c.name === 'seat_no')) {
     db.exec(`ALTER TABLE registrations ADD COLUMN seat_no INTEGER;`);
   }
 
+  // Backfill seat_no before creating/enforcing unique seat index if legacy rows lacked seat_no
   const sessionsNeedingSeatBackfill = db
     .prepare(
       `SELECT DISTINCT session_id
@@ -233,6 +272,87 @@ export function initSchema(db) {
         }
       }
     }
+  }
+
+  // Recreate capacity triggers to account for guest_seats
+  db.exec(`
+    DROP TRIGGER IF EXISTS trg_br01_insert_capacity;
+    DROP TRIGGER IF EXISTS trg_br01_update_capacity;
+    DROP TRIGGER IF EXISTS trg_br08_reduce_capacity;
+
+    CREATE TRIGGER trg_br01_insert_capacity
+    BEFORE INSERT ON registrations
+    WHEN NEW.status IN ('CONFIRMED', 'INVITED', 'ATTENDED', 'NO_SHOW')
+    BEGIN
+      SELECT CASE
+        WHEN (
+          (SELECT COUNT(*)
+           FROM registrations
+           WHERE session_id = NEW.session_id
+             AND status IN ('CONFIRMED', 'INVITED', 'ATTENDED', 'NO_SHOW'))
+          +
+          (SELECT COUNT(*)
+           FROM guest_seats
+           WHERE session_id = NEW.session_id)
+        ) >= (
+          SELECT capacity FROM sessions WHERE id = NEW.session_id
+        )
+        THEN RAISE(ABORT, 'OVER_CAPACITY')
+      END;
+    END;
+
+    CREATE TRIGGER trg_br01_update_capacity
+    BEFORE UPDATE OF status ON registrations
+    WHEN NEW.status IN ('CONFIRMED', 'INVITED', 'ATTENDED', 'NO_SHOW')
+      AND OLD.status NOT IN ('CONFIRMED', 'INVITED', 'ATTENDED', 'NO_SHOW')
+    BEGIN
+      SELECT CASE
+        WHEN (
+          (SELECT COUNT(*)
+           FROM registrations
+           WHERE session_id = NEW.session_id
+             AND status IN ('CONFIRMED', 'INVITED', 'ATTENDED', 'NO_SHOW'))
+          +
+          (SELECT COUNT(*)
+           FROM guest_seats
+           WHERE session_id = NEW.session_id)
+        ) >= (
+          SELECT capacity FROM sessions WHERE id = NEW.session_id
+        )
+        THEN RAISE(ABORT, 'OVER_CAPACITY')
+      END;
+    END;
+
+    CREATE TRIGGER trg_br08_reduce_capacity
+    BEFORE UPDATE OF capacity ON sessions
+    WHEN NEW.capacity < OLD.capacity
+    BEGIN
+      SELECT CASE
+        WHEN NEW.capacity < (
+          (SELECT COUNT(*)
+           FROM registrations
+           WHERE session_id = NEW.id
+             AND status IN ('CONFIRMED', 'INVITED', 'ATTENDED', 'NO_SHOW'))
+          +
+          (SELECT COUNT(*)
+           FROM guest_seats
+           WHERE session_id = NEW.id)
+        )
+        THEN RAISE(ABORT, 'CAPACITY_BELOW_OCCUPIED')
+      END;
+    END;
+  `);
+
+  // Seed default lookup options idempotently
+  const insertType = db.prepare(`INSERT OR IGNORE INTO session_types (name, active) VALUES (?, 1)`);
+  for (const name of DEFAULT_SESSION_TYPES) {
+    insertType.run(name);
+  }
+  const insertLoc = db.prepare(
+    `INSERT OR IGNORE INTO locations (name, capacity_hint, active) VALUES (?, ?, 1)`
+  );
+  for (const loc of DEFAULT_LOCATIONS) {
+    insertLoc.run(loc.name, loc.capacity_hint);
   }
 }
 
@@ -333,9 +453,25 @@ export function seedDatabaseIfEmpty(db) {
       ).lastInsertRowid
     );
 
+    // Extra students to fill s1 (capacity 20) realistically for waitlist demonstration
+    const extraStudents = [];
+    for (let i = 7; i <= 24; i += 1) {
+      const uid = Number(
+        insertUser.run(
+          `Sinh viên Mẫu ${i}`,
+          `sv${i}@student.edu.vn`,
+          defaultHash,
+          'SV',
+          `2212${String(i).padStart(3, '0')}`,
+          iso(-7400 + i * 10)
+        ).lastInsertRowid
+      );
+      extraStudents.push(uid);
+    }
+
     const insertWorkshop = db.prepare(`
-      INSERT INTO workshops (title, description, speaker, created_by, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?)
+      INSERT INTO workshops (title, description, speaker, status, created_by, created_at, updated_at)
+      VALUES (?, ?, ?, 'PUBLISHED', ?, ?, ?)
     `);
 
     const ws1 = Number(
@@ -374,11 +510,12 @@ export function seedDatabaseIfEmpty(db) {
     const insertSession = db.prepare(`
       INSERT INTO sessions (
         workshop_id, label, start_at, end_at, reg_open_at, reg_close_at,
-        location, capacity, invite_window_minutes, attendance_finalized, created_at, updated_at
+        location, capacity, seat_rows, seat_cols, invite_window_minutes, attendance_finalized, created_at, updated_at
       )
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
 
+    // s1: FULL (capacity 20: 2 guest + 17 confirmed + 1 invited = 20, plus 2 waitlisted)
     const s1 = Number(
       insertSession.run(
         ws1,
@@ -388,7 +525,9 @@ export function seedDatabaseIfEmpty(db) {
         iso(-1440),
         iso(2760),
         'Phòng Lab B1-302, Tòa B1',
-        2,
+        20,
+        4,
+        6,
         1440,
         0,
         iso(-2880),
@@ -396,6 +535,7 @@ export function seedDatabaseIfEmpty(db) {
       ).lastInsertRowid
     );
 
+    // s2: OPEN (capacity 24: 2 confirmed, 22 free) - afternoon same day (non-overlapping)
     const s2 = Number(
       insertSession.run(
         ws1,
@@ -405,7 +545,9 @@ export function seedDatabaseIfEmpty(db) {
         iso(-1440),
         iso(3000),
         'Hội trường A2-105, Tòa A2',
-        3,
+        24,
+        4,
+        6,
         1440,
         0,
         iso(-2880),
@@ -413,16 +555,19 @@ export function seedDatabaseIfEmpty(db) {
       ).lastInsertRowid
     );
 
+    // s3: UPCOMING (not open yet, allows BTC guest seat editing!) - capacity 24, 2 guest seats
     const s3 = Number(
       insertSession.run(
         ws2,
         'Ca 1 — Sáng Chủ Nhật',
         iso(4320),
         iso(4500),
-        iso(-720),
+        iso(360),
         iso(4200),
         'Phòng Seminar C4-201',
-        5,
+        24,
+        4,
+        6,
         1440,
         0,
         iso(-1440),
@@ -430,16 +575,39 @@ export function seedDatabaseIfEmpty(db) {
       ).lastInsertRowid
     );
 
+    // s3b: OPEN & overlaps s2 (3150..3330) so overlap guard can be tested right away in UI!
+    const s3b = Number(
+      insertSession.run(
+        ws2,
+        'Ca 2 — Chiều Thứ Bảy',
+        iso(3150),
+        iso(3330),
+        iso(-720),
+        iso(3000),
+        'Phòng Hội thảo D1-101',
+        20,
+        4,
+        6,
+        1440,
+        0,
+        iso(-1440),
+        iso(-1440)
+      ).lastInsertRowid
+    );
+
+    // s4: ONGOING (now is inside [-30, +120], duration 150 min)
     const s4 = Number(
       insertSession.run(
         ws2,
         'Ca 2 — Chiều Thứ Ba',
         iso(-30),
-        iso(90),
+        iso(120),
         iso(-2880),
         iso(-60),
         'Phòng Hội thảo D1-101',
+        20,
         4,
+        6,
         1440,
         0,
         iso(-2880),
@@ -447,6 +615,7 @@ export function seedDatabaseIfEmpty(db) {
       ).lastInsertRowid
     );
 
+    // s5: ENDED (duration 180 min)
     const s5 = Number(
       insertSession.run(
         ws3,
@@ -456,13 +625,25 @@ export function seedDatabaseIfEmpty(db) {
         iso(-5760),
         iso(-1620),
         'Phòng Lab B1-405',
+        20,
         4,
+        6,
         1440,
         1,
         iso(-5760),
         iso(-1320)
       ).lastInsertRowid
     );
+
+    // Seed guest seats (seats 1 & 2 on s1, seats 1 & 2 on s3)
+    const insertGuest = db.prepare(`
+      INSERT INTO guest_seats (session_id, seat_no, guest_name, note, created_by, created_at)
+      VALUES (?, ?, ?, ?, ?, ?)
+    `);
+    insertGuest.run(s1, 1, 'PGS.TS. Trần Văn Hùng', 'Diễn giả khách mời', btc1, iso(-2000));
+    insertGuest.run(s1, 2, 'Chị Lê Minh Tâm', 'Đại diện doanh nghiệp', btc1, iso(-2000));
+    insertGuest.run(s3, 1, 'TS. Phạm Anh Tú', 'Khách mời chuyên môn', btc1, iso(-1000));
+    insertGuest.run(s3, 2, 'Anh Đỗ Quang Huy', 'Cố vấn kỹ thuật', btc1, iso(-1000));
 
     const insertReg = db.prepare(`
       INSERT INTO registrations (
@@ -486,10 +667,20 @@ export function seedDatabaseIfEmpty(db) {
       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
     `);
 
+    // s1: seat 1,2 = guest. seat 3 = sv1 CONFIRMED. seat 4 = sv2 INVITED. seats 5..20 (16 seats) = extraStudents[0..15] CONFIRMED
     const r1 = Number(
-      insertReg.run(sv1, s1, 'CONFIRMED', null, 1, null, null, iso(-1200), null, null, iso(-1200), iso(-1200)).lastInsertRowid
+      insertReg.run(sv1, s1, 'CONFIRMED', null, 3, null, null, iso(-1200), null, null, iso(-1200), iso(-1200)).lastInsertRowid
     );
     insertHistory.run(r1, s1, sv1, null, 'CONFIRMED', sv1, 'SV', 'Đăng ký chỗ thành công', iso(-1200));
+
+    for (let i = 0; i < 16; i += 1) {
+      const uid = extraStudents[i];
+      const seatNo = i + 5;
+      const rid = Number(
+        insertReg.run(uid, s1, 'CONFIRMED', null, seatNo, null, null, iso(-1180 + i), null, null, iso(-1180 + i), iso(-1180 + i)).lastInsertRowid
+      );
+      insertHistory.run(rid, s1, uid, null, 'CONFIRMED', uid, 'SV', 'Đăng ký chỗ thành công', iso(-1180 + i));
+    }
 
     const r1Cancel = Number(
       insertReg.run(sv6, s1, 'CANCELLED', null, null, null, null, iso(-1150), null, iso(-60), iso(-1150), iso(-60)).lastInsertRowid
@@ -498,7 +689,7 @@ export function seedDatabaseIfEmpty(db) {
     insertHistory.run(r1Cancel, s1, sv6, 'CONFIRMED', 'CANCELLED', sv6, 'SV', 'Hủy đăng ký', iso(-60));
 
     const r2 = Number(
-      insertReg.run(sv2, s1, 'INVITED', null, 2, iso(1380), iso(-60), null, null, null, iso(-1100), iso(-60)).lastInsertRowid
+      insertReg.run(sv2, s1, 'INVITED', null, 4, iso(1380), iso(-60), null, null, null, iso(-1100), iso(-60)).lastInsertRowid
     );
     insertHistory.run(r2, s1, sv2, null, 'WAITLISTED', sv2, 'SV', 'Vào danh sách chờ (#1)', iso(-1100));
     insertHistory.run(r2, s1, sv2, 'WAITLISTED', 'INVITED', null, 'SYSTEM', 'Mời nhận chỗ từ danh sách chờ', iso(-60));
@@ -523,6 +714,7 @@ export function seedDatabaseIfEmpty(db) {
     );
     insertHistory.run(r4, s1, sv4, null, 'WAITLISTED', sv4, 'SV', 'Vào danh sách chờ', iso(-900));
 
+    // s2: sv4 & sv5 confirmed
     const r5 = Number(
       insertReg.run(sv4, s2, 'CONFIRMED', null, 1, null, null, iso(-800), null, null, iso(-800), iso(-800)).lastInsertRowid
     );
@@ -533,11 +725,13 @@ export function seedDatabaseIfEmpty(db) {
     );
     insertHistory.run(r6, s2, sv5, null, 'CONFIRMED', sv5, 'SV', 'Đăng ký chỗ thành công', iso(-750));
 
+    // s3b: sv1 confirmed so overlap with s2 (3120..3300 vs 3150..3330) triggers if sv1 tries s2!
     const r7 = Number(
-      insertReg.run(sv2, s3, 'CONFIRMED', null, 1, null, null, iso(-500), null, null, iso(-500), iso(-500)).lastInsertRowid
+      insertReg.run(sv1, s3b, 'CONFIRMED', null, 1, null, null, iso(-500), null, null, iso(-500), iso(-500)).lastInsertRowid
     );
-    insertHistory.run(r7, s3, sv2, null, 'CONFIRMED', sv2, 'SV', 'Đăng ký chỗ thành công', iso(-500));
+    insertHistory.run(r7, s3b, sv1, null, 'CONFIRMED', sv1, 'SV', 'Đăng ký chỗ thành công', iso(-500));
 
+    // s4 (ONGOING): sv1 ATTENDED, sv2 CONFIRMED, sv3 CONFIRMED
     const r8 = Number(
       insertReg.run(sv1, s4, 'ATTENDED', null, 1, null, null, iso(-2000), iso(-15), null, iso(-2000), iso(-15)).lastInsertRowid
     );
@@ -554,6 +748,7 @@ export function seedDatabaseIfEmpty(db) {
     );
     insertHistory.run(r10, s4, sv3, null, 'CONFIRMED', sv3, 'SV', 'Đăng ký chỗ thành công', iso(-1900));
 
+    // s5 (ENDED): sv1..sv3 ATTENDED, sv4 NO_SHOW, sv5 CANCELLED, sv6 EXPIRED
     const r11 = Number(
       insertReg.run(sv1, s5, 'ATTENDED', null, 1, null, null, iso(-5000), iso(-1450), null, iso(-5000), iso(-1450)).lastInsertRowid
     );

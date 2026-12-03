@@ -15,9 +15,9 @@ function getGridColumns(capacity) {
   return 8;
 }
 
-export function formatSeatLabel(seatNo, capacity) {
+export function formatSeatLabel(seatNo, capacity, seatCols = null) {
   if (!seatNo || seatNo < 1) return null;
-  const cols = getGridColumns(Math.max(1, Number(capacity) || 1));
+  const cols = seatCols || getGridColumns(Math.max(1, Number(capacity) || 1));
   const zeroIdx = seatNo - 1;
   const r = Math.floor(zeroIdx / cols);
   const c = zeroIdx % cols;
@@ -26,9 +26,11 @@ export function formatSeatLabel(seatNo, capacity) {
 
 export function SeatMap({
   capacity = 0,
+  seatCols = null,
   confirmedCount = 0,
   invitedCount = 0,
   occupiedSeats = null,
+  guestSeats = null,
   myStatus = null,
   mySeatNo = null,
   selectedSeatIndex = null,
@@ -36,10 +38,11 @@ export function SeatMap({
   holders = null,
   invitedHolders = null,
   interactiveAvailable = false,
+  interactiveGuestEdit = false,
   compact = false,
 }) {
   const safeCapacity = Math.max(0, Number(capacity) || 0);
-  const cols = getGridColumns(safeCapacity);
+  const cols = seatCols || getGridColumns(safeCapacity);
   const totalRows = Math.ceil(safeCapacity / cols);
   const hasAisle = cols >= 6;
   const aisleAfterCol = Math.floor(cols / 2) - 1;
@@ -49,7 +52,18 @@ export function SeatMap({
     seatNo: i + 1,
     kind: 'EMPTY',
     holder: null,
+    guest: null,
   }));
+
+  if (Array.isArray(guestSeats) && guestSeats.length > 0) {
+    for (const gs of guestSeats) {
+      const sn = typeof gs === 'number' ? gs : gs.seat_no;
+      if (sn >= 1 && sn <= safeCapacity) {
+        seats[sn - 1].kind = 'GUEST';
+        seats[sn - 1].guest = typeof gs === 'number' ? { seat_no: sn } : gs;
+      }
+    }
+  }
 
   const hasDetailedHolders = Array.isArray(holders) || Array.isArray(invitedHolders);
 
@@ -95,7 +109,7 @@ export function SeatMap({
 
     for (const occ of occupiedSeats) {
       const idx = occ.seat_no - 1;
-      if (idx >= 0 && idx < safeCapacity) {
+      if (idx >= 0 && idx < safeCapacity && seats[idx].kind !== 'GUEST') {
         if (mySeatNo && occ.seat_no === mySeatNo) {
           if (isMyConfirmed) seats[idx].kind = 'MINE_CONFIRMED';
           else if (isMyInvited) seats[idx].kind = 'MINE_INVITED';
@@ -109,18 +123,26 @@ export function SeatMap({
     const isMyConfirmed = ['CONFIRMED', 'ATTENDED', 'NO_SHOW'].includes(myStatus);
     const isMyInvited = myStatus === 'INVITED';
 
-    const occupiedTotal = Math.min(safeCapacity, Math.max(0, confirmedCount));
-    const invitedTotal = Math.min(safeCapacity - occupiedTotal, Math.max(0, invitedCount));
+    const emptyIndices = seats
+      .filter((s) => s.kind === 'EMPTY')
+      .map((s) => s.index);
+
+    const occupiedTotal = Math.min(emptyIndices.length, Math.max(0, confirmedCount));
+    const invitedTotal = Math.min(
+      emptyIndices.length - occupiedTotal,
+      Math.max(0, invitedCount)
+    );
 
     const myConfirmedSlot = isMyConfirmed && occupiedTotal > 0 ? occupiedTotal - 1 : -1;
     const myInvitedSlot =
       isMyInvited && invitedTotal > 0 ? occupiedTotal + invitedTotal - 1 : -1;
 
-    for (let i = 0; i < safeCapacity; i++) {
-      if (i < occupiedTotal) {
-        seats[i].kind = i === myConfirmedSlot ? 'MINE_CONFIRMED' : 'CONFIRMED';
-      } else if (i < occupiedTotal + invitedTotal) {
-        seats[i].kind = i === myInvitedSlot ? 'MINE_INVITED' : 'INVITED';
+    for (let k = 0; k < emptyIndices.length; k++) {
+      const idx = emptyIndices[k];
+      if (k < occupiedTotal) {
+        seats[idx].kind = k === myConfirmedSlot ? 'MINE_CONFIRMED' : 'CONFIRMED';
+      } else if (k < occupiedTotal + invitedTotal) {
+        seats[idx].kind = k === myInvitedSlot ? 'MINE_INVITED' : 'INVITED';
       }
     }
   }
@@ -140,6 +162,9 @@ export function SeatMap({
     }
     rows.push({ rowLabel: getRowLabel(r), items: rowSeats });
   }
+
+  const showGuestLegend =
+    (Array.isArray(guestSeats) && guestSeats.length > 0) || interactiveGuestEdit;
 
   return (
     <div className="w-full select-none">
@@ -163,18 +188,31 @@ export function SeatMap({
                   const isSelected = selectedSeatIndex === seat.index;
                   const canClick =
                     (interactiveAvailable && seat.kind === 'EMPTY') ||
+                    (interactiveGuestEdit &&
+                      (seat.kind === 'EMPTY' || seat.kind === 'GUEST')) ||
                     (hasDetailedHolders && seat.holder && onSelectSeat);
 
                   let seatStyle =
                     'border-slate-200 bg-white text-slate-500 hover:border-indigo-400 hover:text-indigo-700';
                   let backrestStyle = 'bg-slate-200';
                   let tooltip = `${seat.label} · Còn trống`;
+                  let inlineBgStyle = undefined;
 
                   if (isSelected) {
                     seatStyle =
                       'border-indigo-600 bg-indigo-600 text-white shadow-sm shadow-indigo-600/25 ring-2 ring-indigo-600/20';
                     backrestStyle = 'bg-indigo-400';
                     tooltip = `${seat.label} · Đang chọn`;
+                  } else if (seat.kind === 'GUEST') {
+                    seatStyle = 'border-slate-300 text-slate-500';
+                    backrestStyle = 'bg-slate-400/60';
+                    inlineBgStyle = {
+                      backgroundImage:
+                        'repeating-linear-gradient(-45deg, #f1f5f9, #f1f5f9 4px, #e2e8f0 4px, #e2e8f0 8px)',
+                    };
+                    tooltip = seat.guest?.guest_name
+                      ? `${seat.label} · Khách mời: ${seat.guest.guest_name}`
+                      : `${seat.label} · Ghế khách mời`;
                   } else if (seat.kind === 'MINE_CONFIRMED') {
                     seatStyle =
                       'border-indigo-600 bg-indigo-600 text-white shadow-xs';
@@ -221,6 +259,8 @@ export function SeatMap({
                         type="button"
                         disabled={!canClick}
                         title={tooltip}
+                        aria-label={tooltip}
+                        style={inlineBgStyle}
                         onClick={() => canClick && onSelectSeat?.(seat.index, seat)}
                         className={`group relative flex flex-col items-center justify-center rounded-lg border font-semibold transition ${sizeClass} ${seatStyle} ${
                           canClick ? 'cursor-pointer' : 'cursor-default'
@@ -260,6 +300,18 @@ export function SeatMap({
           <span className="h-3 w-3 rounded border border-amber-300 bg-amber-100" />
           Đang giữ mời
         </span>
+        {showGuestLegend && (
+          <span className="inline-flex items-center gap-1.5">
+            <span
+              className="h-3 w-3 rounded border border-slate-300"
+              style={{
+                backgroundImage:
+                  'repeating-linear-gradient(-45deg, #f1f5f9, #f1f5f9 2px, #cbd5e1 2px, #cbd5e1 4px)',
+              }}
+            />
+            Khách mời
+          </span>
+        )}
         {hasDetailedHolders ? (
           <>
             <span className="inline-flex items-center gap-1.5">

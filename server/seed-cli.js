@@ -23,6 +23,7 @@ if (!unlinkedAll) {
     DELETE FROM session_changes;
     DELETE FROM registration_history;
     DELETE FROM registrations;
+    DELETE FROM guest_seats;
     DELETE FROM sessions;
     DELETE FROM workshops;
     DELETE FROM users;

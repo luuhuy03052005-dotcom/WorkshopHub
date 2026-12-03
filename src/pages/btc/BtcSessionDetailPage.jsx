@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useParams, useSearchParams } from 'react-router-dom';
 import {
   ArrowLeft,
@@ -8,11 +8,13 @@ import {
   ClipboardCheck,
   History,
   ListChecks,
+  Mail,
   MapPin,
   RefreshCw,
   RotateCcw,
   Save,
   Search,
+  Send,
   Settings2,
   Users,
   X,
@@ -30,6 +32,11 @@ import {
   StatusBadge,
 } from '../../components/StatusBadge.jsx';
 import { SeatMap } from '../../components/SeatMap.jsx';
+import {
+  validateEmailField,
+  validateGuestSeatForm,
+  validateSessionForm,
+} from '../../lib/validation.js';
 
 const FIELD_VI_LABELS = {
   label: 'Tên ca',
@@ -63,15 +70,37 @@ export function BtcSessionDetailPage() {
   const [attendanceFilter, setAttendanceFilter] = useState('');
 
   const [editForm, setEditForm] = useState(null);
+  const [editErrors, setEditErrors] = useState({});
   const [savingEdit, setSavingEdit] = useState(false);
   const [selectedSeatInfo, setSelectedSeatInfo] = useState(null);
+  const [sessionTypes, setSessionTypes] = useState([]);
+  const [locations, setLocations] = useState([]);
+  const [guestSeatDraft, setGuestSeatDraft] = useState(null); // { seatNo, label, existingGuest }
+  const [guestNameInput, setGuestNameInput] = useState('');
+  const [guestErrors, setGuestErrors] = useState({});
+  const [savingGuestSeat, setSavingGuestSeat] = useState(false);
+
+  // Email invite + quick autocomplete
+  const [inviteEmail, setInviteEmail] = useState('');
+  const [inviteEmailError, setInviteEmailError] = useState('');
+  const [inviteSuggestions, setInviteSuggestions] = useState([]);
+  const [suggestOpen, setSuggestOpen] = useState(false);
+  const [activeSuggestIdx, setActiveSuggestIdx] = useState(-1);
+  const [sendingInvite, setSendingInvite] = useState(false);
+  const suggestBoxRef = useRef(null);
 
   const loadDetail = useCallback(
     async (silent = false) => {
       if (!silent) setLoading(true);
       try {
-        const data = await apiFetch(`/api/btc/sessions/${sessionId}`);
+        const [data, typesData, locsData] = await Promise.all([
+          apiFetch(`/api/btc/sessions/${sessionId}`),
+          apiFetch('/api/session-types?all=1'),
+          apiFetch('/api/locations?all=1'),
+        ]);
         setDetail(data);
+        setSessionTypes(typesData.session_types || []);
+        setLocations(locsData.locations || []);
         setEditForm((prev) => {
           if (prev && silent) return prev;
           return {
@@ -101,6 +130,38 @@ export function BtcSessionDetailPage() {
     }, 10_000);
     return () => clearInterval(timer);
   }, [loadDetail]);
+
+  useEffect(() => {
+    const handleOutside = (e) => {
+      if (suggestBoxRef.current && !suggestBoxRef.current.contains(e.target)) {
+        setSuggestOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleOutside);
+    return () => document.removeEventListener('mousedown', handleOutside);
+  }, []);
+
+  useEffect(() => {
+    if (!suggestOpen) return undefined;
+    let active = true;
+    const timer = setTimeout(async () => {
+      try {
+        const res = await apiFetch(
+          `/api/btc/users/suggest?q=${encodeURIComponent(inviteEmail.trim())}&sessionId=${sessionId}`
+        );
+        if (active) {
+          setInviteSuggestions(res.students || []);
+          setActiveSuggestIdx(-1);
+        }
+      } catch {
+        if (active) setInviteSuggestions([]);
+      }
+    }, 120);
+    return () => {
+      active = false;
+      clearTimeout(timer);
+    };
+  }, [inviteEmail, suggestOpen, sessionId]);
 
   const switchTab = (tabId) => {
     setActiveTab(tabId);
@@ -144,9 +205,91 @@ export function BtcSessionDetailPage() {
     }
   };
 
+  const handleAddGuestSeat = async (e) => {
+    e.preventDefault();
+    if (!guestSeatDraft) return;
+    const check = validateGuestSeatForm({
+      guestName: guestNameInput,
+    });
+    setGuestErrors(check.errors);
+    if (!check.valid) return;
+    setSavingGuestSeat(true);
+    try {
+      await apiFetch(`/api/btc/sessions/${sessionId}/guest-seats`, {
+        method: 'POST',
+        body: {
+          seat_no: guestSeatDraft.seatNo,
+          guest_name: guestNameInput.trim(),
+        },
+      });
+      showToast(`Đã đánh dấu ghế ${guestSeatDraft.label} cho khách mời.`);
+      setGuestSeatDraft(null);
+      setGuestNameInput('');
+      setGuestErrors({});
+      await loadDetail(true);
+    } catch (err) {
+      showToast(err.message, 'error');
+    } finally {
+      setSavingGuestSeat(false);
+    }
+  };
+
+  const handleSendEmailInvite = async (e) => {
+    e.preventDefault();
+    const errMsg = validateEmailField(inviteEmail);
+    setInviteEmailError(errMsg);
+    if (errMsg) return;
+    setSendingInvite(true);
+    try {
+      const res = await apiFetch(`/api/btc/sessions/${sessionId}/invite-email`, {
+        method: 'POST',
+        body: { email: inviteEmail.trim().toLowerCase() },
+      });
+      showToast(
+        res.account_found
+          ? `Đã gửi lời mời giữ chỗ đến ${res.invitation.email}.`
+          : `Đã gửi lời mời đến ${res.invitation.email}.`
+      );
+      setInviteEmail('');
+      setInviteEmailError('');
+      setSuggestOpen(false);
+      await loadDetail(true);
+    } catch (err) {
+      setInviteEmailError(err.message);
+      showToast(err.message, 'error');
+    } finally {
+      setSendingInvite(false);
+    }
+  };
+
+  const handleRemoveGuestSeat = async (seatNo, label) => {
+    setSavingGuestSeat(true);
+    try {
+      await apiFetch(`/api/btc/sessions/${sessionId}/guest-seats/${seatNo}`, {
+        method: 'DELETE',
+      });
+      showToast(`Đã bỏ đánh dấu khách mời ở ghế ${label}.`);
+      setGuestSeatDraft(null);
+      await loadDetail(true);
+    } catch (err) {
+      showToast(err.message, 'error');
+    } finally {
+      setSavingGuestSeat(false);
+    }
+  };
+
   const handleSaveSessionEdit = async (e) => {
     e.preventDefault();
     if (!editForm) return;
+    const minCap = Math.max(
+      20,
+      (detail?.rosters?.confirmed?.length || 0) +
+        (detail?.rosters?.invited?.length || 0) +
+        (detail?.guest_seats?.length || 0)
+    );
+    const check = validateSessionForm(editForm, { minCapacity: minCap });
+    setEditErrors(check.errors);
+    if (!check.valid) return;
     setSavingEdit(true);
     try {
       const res = await apiFetch(`/api/sessions/${sessionId}`, {
@@ -166,6 +309,7 @@ export function BtcSessionDetailPage() {
       showToast(
         res.changes.length === 0 ? 'Không có thay đổi.' : 'Đã lưu cập nhật thông tin ca.'
       );
+      setEditErrors({});
       await loadDetail();
     } catch (err) {
       showToast(err.message, 'error');
@@ -204,8 +348,16 @@ export function BtcSessionDetailPage() {
     );
   }
 
-  const { session, rosters, reconciliation, statistics, session_changes, registration_history } =
-    detail;
+  const {
+    session,
+    guest_seats: guestSeats = [],
+    email_invitations: emailInvitations = [],
+    rosters,
+    reconciliation,
+    statistics,
+    session_changes,
+    registration_history,
+  } = detail;
 
   const filteredSeatHolders = rosters.confirmed.filter((r) => {
     const q = attendanceFilter.trim().toLowerCase();
@@ -217,8 +369,11 @@ export function BtcSessionDetailPage() {
     );
   });
 
-  const minAllowedCapacity =
-    rosters.confirmed.length + rosters.invited.length || 1;
+  const minAllowedCapacity = Math.max(
+    20,
+    rosters.confirmed.length + rosters.invited.length + guestSeats.length
+  );
+  const attendanceOpen = new Date(session.start_at).getTime() <= Date.now();
 
   return (
     <div className="mx-auto max-w-7xl px-4 py-8 sm:px-6 lg:px-8">
@@ -323,10 +478,13 @@ export function BtcSessionDetailPage() {
             <div className="mb-4 flex flex-col justify-between gap-2 sm:flex-row sm:items-center">
               <div>
                 <h2 className="text-sm font-bold text-slate-900">
-                  Sơ đồ ghế ngồi ({session.seats_held}/{session.capacity} ghế đang giữ)
+                  Sơ đồ ghế ngồi ({session.seats_held}/{session.student_capacity ?? session.capacity} ghế SV
+                  {guestSeats.length > 0 ? ` · ${guestSeats.length} khách mời` : ''})
                 </h2>
                 <p className="text-xs text-slate-500">
-                  Chọn vào từng ghế để xem thông tin người giữ chỗ
+                  {session.can_edit_guest_seats
+                    ? 'Chọn ghế có người để xem chi tiết, hoặc chọn ghế trống để đánh dấu ghế khách mời.'
+                    : 'Chọn vào từng ghế để xem thông tin người giữ chỗ.'}
                 </p>
               </div>
               {selectedSeatInfo && (
@@ -347,19 +505,290 @@ export function BtcSessionDetailPage() {
               )}
             </div>
 
+            {guestSeatDraft && (
+              <div className="mb-4 rounded-xl border border-indigo-200 bg-indigo-50/60 p-4">
+                {guestSeatDraft.existingGuest ? (
+                  <div className="flex flex-wrap items-center justify-between gap-3 text-xs">
+                    <div>
+                      <span className="font-bold text-indigo-700">
+                        Ghế {guestSeatDraft.label} (Khách mời):{' '}
+                      </span>
+                      <span className="font-semibold text-slate-900">
+                        {guestSeatDraft.existingGuest.guest_name}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      {session.can_edit_guest_seats && (
+                        <button
+                          type="button"
+                          disabled={savingGuestSeat}
+                          onClick={() =>
+                            handleRemoveGuestSeat(
+                              guestSeatDraft.seatNo,
+                              guestSeatDraft.label
+                            )
+                          }
+                          className="rounded-lg border border-rose-200 bg-white px-3 py-1.5 font-semibold text-rose-700 hover:bg-rose-50 disabled:opacity-50"
+                        >
+                          Bỏ ghế khách mời
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => setGuestSeatDraft(null)}
+                        className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-semibold text-slate-600 hover:bg-slate-50"
+                      >
+                        Đóng
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <form
+                    onSubmit={handleAddGuestSeat}
+                    noValidate
+                    className="space-y-2"
+                  >
+                    <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center">
+                      <span className="shrink-0 text-xs font-bold text-indigo-700">
+                        Đánh dấu ghế {guestSeatDraft.label} cho khách mời:
+                      </span>
+                      <input
+                        type="text"
+                        maxLength={100}
+                        value={guestNameInput}
+                        onChange={(e) => {
+                          setGuestNameInput(e.target.value);
+                          if (guestErrors.guestName) {
+                            setGuestErrors((p) => ({ ...p, guestName: '' }));
+                          }
+                        }}
+                        placeholder="Họ tên khách mời..."
+                        className={`flex-1 rounded-lg border bg-white px-3 py-1.5 text-xs focus:outline-none ${
+                          guestErrors.guestName
+                            ? 'border-rose-400 focus:border-rose-500'
+                            : 'border-slate-300 focus:border-indigo-600'
+                        }`}
+                      />
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="submit"
+                          disabled={savingGuestSeat}
+                          className="rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
+                        >
+                          {savingGuestSeat ? 'Đang lưu...' : 'Lưu khách mời'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setGuestSeatDraft(null);
+                            setGuestErrors({});
+                          }}
+                          className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-600 hover:bg-slate-50"
+                        >
+                          Hủy
+                        </button>
+                      </div>
+                    </div>
+                    {guestErrors.guestName && (
+                      <p className="text-[11px] font-medium text-rose-600">
+                        {guestErrors.guestName}
+                      </p>
+                    )}
+                  </form>
+                )}
+              </div>
+            )}
+
             <SeatMap
               capacity={session.capacity}
+              seatCols={session.seat_cols}
+              guestSeats={guestSeats}
               holders={rosters.confirmed}
               invitedHolders={rosters.invited}
-              selectedSeatIndex={selectedSeatInfo?.index ?? null}
-              onSelectSeat={(index, meta) =>
-                setSelectedSeatInfo({
-                  index,
-                  label: meta.label,
-                  holder: meta.holder,
-                })
+              interactiveGuestEdit={session.can_edit_guest_seats}
+              selectedSeatIndex={
+                guestSeatDraft
+                  ? guestSeatDraft.seatNo - 1
+                  : selectedSeatInfo?.index ?? null
               }
+              onSelectSeat={(index, meta) => {
+                if (meta.holder) {
+                  setGuestSeatDraft(null);
+                  setSelectedSeatInfo({
+                    index,
+                    label: meta.label,
+                    holder: meta.holder,
+                  });
+                } else if (session.can_edit_guest_seats) {
+                  setSelectedSeatInfo(null);
+                  setGuestSeatDraft({
+                    seatNo: index + 1,
+                    label: meta.label,
+                    existingGuest: meta.guest || null,
+                  });
+                }
+              }}
             />
+          </div>
+
+          {/* Gửi lời mời tham dự qua email (kèm đề xuất nhanh khi nhập) */}
+          <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-xs">
+            <div className="mb-4 flex flex-col justify-between gap-2 sm:flex-row sm:items-center">
+              <div className="flex items-center gap-2">
+                <Mail className="h-4 w-4 text-indigo-600" />
+                <h2 className="text-sm font-bold text-slate-900">
+                  Gửi lời mời tham dự bằng email
+                </h2>
+              </div>
+              <span className="text-xs text-slate-500">
+                Còn {session.remaining_seats} chỗ trống
+              </span>
+            </div>
+
+            <form
+              onSubmit={handleSendEmailInvite}
+              noValidate
+              className="flex flex-col gap-3 sm:flex-row sm:items-start"
+            >
+              <div className="relative flex-1" ref={suggestBoxRef}>
+                <input
+                  type="email"
+                  maxLength={254}
+                  value={inviteEmail}
+                  disabled={session.phase === 'ENDED' || session.phase === 'CANCELLED'}
+                  onFocus={() => setSuggestOpen(true)}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setInviteEmail(val);
+                    setSuggestOpen(true);
+                    if (inviteEmailError) {
+                      setInviteEmailError(validateEmailField(val));
+                    }
+                  }}
+                  onKeyDown={(e) => {
+                    if (!suggestOpen || inviteSuggestions.length === 0) return;
+                    if (e.key === 'ArrowDown') {
+                      e.preventDefault();
+                      setActiveSuggestIdx((idx) =>
+                        idx < inviteSuggestions.length - 1 ? idx + 1 : 0
+                      );
+                    } else if (e.key === 'ArrowUp') {
+                      e.preventDefault();
+                      setActiveSuggestIdx((idx) =>
+                        idx > 0 ? idx - 1 : inviteSuggestions.length - 1
+                      );
+                    } else if (e.key === 'Enter' && activeSuggestIdx >= 0) {
+                      e.preventDefault();
+                      const chosen = inviteSuggestions[activeSuggestIdx];
+                      setInviteEmail(chosen.email);
+                      setInviteEmailError('');
+                      setSuggestOpen(false);
+                    } else if (e.key === 'Escape') {
+                      setSuggestOpen(false);
+                    }
+                  }}
+                  placeholder="Nhập email hoặc tên/MSSV để đề xuất nhanh..."
+                  className={`w-full rounded-xl border bg-white px-3.5 py-2 text-sm focus:outline-none disabled:bg-slate-50 ${
+                    inviteEmailError
+                      ? 'border-rose-400 focus:border-rose-500'
+                      : 'border-slate-300 focus:border-indigo-600'
+                  }`}
+                />
+
+                {suggestOpen && inviteSuggestions.length > 0 && (
+                  <div
+                    role="listbox"
+                    className="absolute left-0 right-0 z-30 mt-1.5 max-h-60 overflow-y-auto rounded-xl border border-slate-200 bg-white py-1 shadow-lg"
+                  >
+                    {inviteSuggestions.map((stu, idx) => {
+                      const alreadyIn = Boolean(stu.session_status);
+                      return (
+                        <button
+                          key={stu.id}
+                          type="button"
+                          role="option"
+                          aria-selected={idx === activeSuggestIdx}
+                          onClick={() => {
+                            setInviteEmail(stu.email);
+                            setInviteEmailError('');
+                            setSuggestOpen(false);
+                          }}
+                          className={`flex w-full items-center justify-between gap-2 px-3.5 py-2 text-left text-xs transition ${
+                            idx === activeSuggestIdx
+                              ? 'bg-indigo-50 text-indigo-900'
+                              : 'hover:bg-slate-50'
+                          }`}
+                        >
+                          <div className="min-w-0">
+                            <p className="truncate font-semibold text-slate-900">
+                              {stu.full_name}
+                              {stu.student_code && (
+                                <span className="ml-1.5 font-normal text-slate-500">
+                                  · {stu.student_code}
+                                </span>
+                              )}
+                            </p>
+                            <p className="truncate text-[11px] text-slate-500">
+                              {stu.email}
+                            </p>
+                          </div>
+                          {alreadyIn && <StatusBadge status={stu.session_status} />}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {inviteEmailError && (
+                  <p className="mt-1 text-xs font-medium text-rose-600">
+                    {inviteEmailError}
+                  </p>
+                )}
+              </div>
+
+              <button
+                type="submit"
+                disabled={
+                  sendingInvite ||
+                  session.phase === 'ENDED' ||
+                  session.phase === 'CANCELLED'
+                }
+                className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2.5 text-xs font-semibold text-white transition hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                <Send className="h-3.5 w-3.5" />
+                {sendingInvite ? 'Đang gửi...' : 'Gửi lời mời'}
+              </button>
+            </form>
+
+            {emailInvitations.length > 0 && (
+              <div className="mt-4 border-t border-slate-100 pt-3">
+                <p className="mb-2 text-xs font-semibold text-slate-700">
+                  Đã gửi ({emailInvitations.length})
+                </p>
+                <div className="flex flex-wrap gap-2">
+                  {emailInvitations.map((inv) => (
+                    <div
+                      key={inv.id}
+                      className="inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs"
+                    >
+                      <span className="font-medium text-slate-800">
+                        {inv.full_name ? `${inv.full_name} (${inv.email})` : inv.email}
+                      </span>
+                      <StatusBadge
+                        status={
+                          inv.registration_status ||
+                          (inv.status === 'ACCEPTED'
+                            ? 'CONFIRMED'
+                            : inv.status === 'EXPIRED'
+                            ? 'EXPIRED'
+                            : 'INVITED')
+                        }
+                      />
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
 
           <div className="grid gap-6 lg:grid-cols-3">
@@ -517,7 +946,14 @@ export function BtcSessionDetailPage() {
 
           <div className="rounded-2xl border border-slate-200 bg-white shadow-xs">
             <div className="flex flex-col justify-between gap-3 border-b border-slate-100 p-5 sm:flex-row sm:items-center">
-              <h2 className="text-base font-bold text-slate-900">Danh sách điểm danh</h2>
+              <div>
+                <h2 className="text-base font-bold text-slate-900">Danh sách điểm danh</h2>
+                {!attendanceOpen && (
+                  <p className="mt-1 text-xs font-medium text-amber-700">
+                    Điểm danh chỉ mở từ khi ca bắt đầu.
+                  </p>
+                )}
+              </div>
 
               <div className="flex flex-wrap items-center gap-2">
                 <div className="relative">
@@ -584,9 +1020,9 @@ export function BtcSessionDetailPage() {
                           <div className="inline-flex items-center gap-1.5">
                             <button
                               type="button"
-                              disabled={busyRegId === r.id}
+                              disabled={!attendanceOpen || busyRegId === r.id}
                               onClick={() => handleMarkAttendance(r.id, 'ATTENDED')}
-                              className={`inline-flex items-center gap-1 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                              className={`inline-flex items-center gap-1 rounded-lg px-3 py-1.5 text-xs font-semibold transition disabled:cursor-not-allowed disabled:opacity-40 ${
                                 r.status === 'ATTENDED'
                                   ? 'bg-teal-600 text-white'
                                   : 'border border-teal-200 bg-teal-50 text-teal-800 hover:bg-teal-100'
@@ -597,9 +1033,9 @@ export function BtcSessionDetailPage() {
                             </button>
                             <button
                               type="button"
-                              disabled={busyRegId === r.id}
+                              disabled={!attendanceOpen || busyRegId === r.id}
                               onClick={() => handleMarkAttendance(r.id, 'NO_SHOW')}
-                              className={`inline-flex items-center gap-1 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                              className={`inline-flex items-center gap-1 rounded-lg px-3 py-1.5 text-xs font-semibold transition disabled:cursor-not-allowed disabled:opacity-40 ${
                                 r.status === 'NO_SHOW'
                                   ? 'bg-rose-600 text-white'
                                   : 'border border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100'
@@ -611,10 +1047,10 @@ export function BtcSessionDetailPage() {
                             {r.status !== 'CONFIRMED' && session.attendance_finalized === 0 && (
                               <button
                                 type="button"
-                                disabled={busyRegId === r.id}
+                                disabled={!attendanceOpen || busyRegId === r.id}
                                 onClick={() => handleMarkAttendance(r.id, 'CONFIRMED')}
                                 title="Hoàn tác"
-                                className="inline-flex items-center rounded-lg border border-slate-200 p-1.5 text-slate-500 hover:bg-slate-100"
+                                className="inline-flex items-center rounded-lg border border-slate-200 p-1.5 text-slate-500 hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-40"
                               >
                                 <RotateCcw className="h-3.5 w-3.5" />
                               </button>
@@ -637,50 +1073,114 @@ export function BtcSessionDetailPage() {
             <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-xs">
               <h2 className="text-base font-bold text-slate-900">Thông tin ca</h2>
 
-              <form onSubmit={handleSaveSessionEdit} className="mt-5 space-y-4">
+              <form onSubmit={handleSaveSessionEdit} noValidate className="mt-5 space-y-4">
                 <div className="grid gap-4 sm:grid-cols-2">
                   <div>
                     <label className="mb-1 block text-xs font-semibold text-slate-700">
                       Tên ca
                     </label>
-                    <input
-                      type="text"
-                      required
+                    <select
                       value={editForm.label}
-                      onChange={(e) =>
-                        setEditForm({ ...editForm, label: e.target.value })
-                      }
-                      className="w-full rounded-xl border border-slate-300 px-3.5 py-2 text-sm focus:border-indigo-600 focus:outline-none"
-                    />
+                      onChange={(e) => {
+                        setEditForm({ ...editForm, label: e.target.value });
+                        if (editErrors.label) setEditErrors((p) => ({ ...p, label: '' }));
+                      }}
+                      className={`w-full rounded-xl border bg-white px-3.5 py-2 text-sm focus:outline-none ${
+                        editErrors.label
+                          ? 'border-rose-400 focus:border-rose-500'
+                          : 'border-slate-300 focus:border-indigo-600'
+                      }`}
+                    >
+                      {!sessionTypes.some(
+                        (t) => t.active === 1 && t.name === editForm.label
+                      ) &&
+                        editForm.label && (
+                          <option value={editForm.label}>{editForm.label}</option>
+                        )}
+                      {sessionTypes
+                        .filter((t) => t.active === 1)
+                        .map((t) => (
+                          <option key={t.id} value={t.name}>
+                            {t.name}
+                          </option>
+                        ))}
+                    </select>
+                    {editErrors.label && (
+                      <p className="mt-1 text-xs font-medium text-rose-600">
+                        {editErrors.label}
+                      </p>
+                    )}
                   </div>
                   <div>
                     <label className="mb-1 block text-xs font-semibold text-slate-700">
                       Địa điểm
                     </label>
-                    <input
-                      type="text"
-                      required
+                    <select
                       value={editForm.location}
-                      onChange={(e) =>
-                        setEditForm({ ...editForm, location: e.target.value })
-                      }
-                      className="w-full rounded-xl border border-slate-300 px-3.5 py-2 text-sm focus:border-indigo-600 focus:outline-none"
-                    />
+                      onChange={(e) => {
+                        setEditForm({ ...editForm, location: e.target.value });
+                        if (editErrors.location) {
+                          setEditErrors((p) => ({ ...p, location: '' }));
+                        }
+                      }}
+                      className={`w-full rounded-xl border bg-white px-3.5 py-2 text-sm focus:outline-none ${
+                        editErrors.location
+                          ? 'border-rose-400 focus:border-rose-500'
+                          : 'border-slate-300 focus:border-indigo-600'
+                      }`}
+                    >
+                      {!locations.some(
+                        (l) => l.active === 1 && l.name === editForm.location
+                      ) &&
+                        editForm.location && (
+                          <option value={editForm.location}>{editForm.location}</option>
+                        )}
+                      {locations
+                        .filter((l) => l.active === 1)
+                        .map((l) => (
+                          <option key={l.id} value={l.name}>
+                            {l.name}
+                          </option>
+                        ))}
+                    </select>
+                    {editErrors.location && (
+                      <p className="mt-1 text-xs font-medium text-rose-600">
+                        {editErrors.location}
+                      </p>
+                    )}
                   </div>
                   <div>
                     <label className="mb-1 block text-xs font-semibold text-slate-700">
-                      Sức chứa (tối thiểu {minAllowedCapacity})
+                      Sức chứa
                     </label>
                     <input
                       type="number"
-                      min={1}
-                      required
+                      min={minAllowedCapacity}
+                      max={500}
                       value={editForm.capacity}
-                      onChange={(e) =>
-                        setEditForm({ ...editForm, capacity: e.target.value })
-                      }
-                      className="w-full rounded-xl border border-slate-300 px-3.5 py-2 text-sm focus:border-indigo-600 focus:outline-none"
+                      onChange={(e) => {
+                        const next = { ...editForm, capacity: e.target.value };
+                        setEditForm(next);
+                        if (editErrors.capacity) {
+                          setEditErrors((p) => ({
+                            ...p,
+                            capacity: validateSessionForm(next, {
+                              minCapacity: minAllowedCapacity,
+                            }).errors.capacity,
+                          }));
+                        }
+                      }}
+                      className={`w-full rounded-xl border px-3.5 py-2 text-sm focus:outline-none ${
+                        editErrors.capacity
+                          ? 'border-rose-400 focus:border-rose-500'
+                          : 'border-slate-300 focus:border-indigo-600'
+                      }`}
                     />
+                    {editErrors.capacity && (
+                      <p className="mt-1 text-xs font-medium text-rose-600">
+                        {editErrors.capacity}
+                      </p>
+                    )}
                   </div>
                   <div>
                     <label className="mb-1 block text-xs font-semibold text-slate-700">
@@ -689,16 +1189,28 @@ export function BtcSessionDetailPage() {
                     <input
                       type="number"
                       min={1}
-                      required
+                      max={10080}
                       value={editForm.invite_window_minutes}
-                      onChange={(e) =>
+                      onChange={(e) => {
                         setEditForm({
                           ...editForm,
                           invite_window_minutes: e.target.value,
-                        })
-                      }
-                      className="w-full rounded-xl border border-slate-300 px-3.5 py-2 text-sm focus:border-indigo-600 focus:outline-none"
+                        });
+                        if (editErrors.invite_window_minutes) {
+                          setEditErrors((p) => ({ ...p, invite_window_minutes: '' }));
+                        }
+                      }}
+                      className={`w-full rounded-xl border px-3.5 py-2 text-sm focus:outline-none ${
+                        editErrors.invite_window_minutes
+                          ? 'border-rose-400 focus:border-rose-500'
+                          : 'border-slate-300 focus:border-indigo-600'
+                      }`}
                     />
+                    {editErrors.invite_window_minutes && (
+                      <p className="mt-1 text-xs font-medium text-rose-600">
+                        {editErrors.invite_window_minutes}
+                      </p>
+                    )}
                   </div>
                   <div>
                     <label className="mb-1 block text-xs font-semibold text-slate-700">
@@ -706,13 +1218,24 @@ export function BtcSessionDetailPage() {
                     </label>
                     <input
                       type="datetime-local"
-                      required
                       value={editForm.reg_open_at}
-                      onChange={(e) =>
-                        setEditForm({ ...editForm, reg_open_at: e.target.value })
-                      }
-                      className="w-full rounded-xl border border-slate-300 px-3.5 py-2 text-sm focus:border-indigo-600 focus:outline-none"
+                      onChange={(e) => {
+                        setEditForm({ ...editForm, reg_open_at: e.target.value });
+                        if (editErrors.reg_open_at) {
+                          setEditErrors((p) => ({ ...p, reg_open_at: '' }));
+                        }
+                      }}
+                      className={`w-full rounded-xl border px-3.5 py-2 text-sm focus:outline-none ${
+                        editErrors.reg_open_at
+                          ? 'border-rose-400 focus:border-rose-500'
+                          : 'border-slate-300 focus:border-indigo-600'
+                      }`}
                     />
+                    {editErrors.reg_open_at && (
+                      <p className="mt-1 text-xs font-medium text-rose-600">
+                        {editErrors.reg_open_at}
+                      </p>
+                    )}
                   </div>
                   <div>
                     <label className="mb-1 block text-xs font-semibold text-slate-700">
@@ -720,13 +1243,24 @@ export function BtcSessionDetailPage() {
                     </label>
                     <input
                       type="datetime-local"
-                      required
                       value={editForm.reg_close_at}
-                      onChange={(e) =>
-                        setEditForm({ ...editForm, reg_close_at: e.target.value })
-                      }
-                      className="w-full rounded-xl border border-slate-300 px-3.5 py-2 text-sm focus:border-indigo-600 focus:outline-none"
+                      onChange={(e) => {
+                        setEditForm({ ...editForm, reg_close_at: e.target.value });
+                        if (editErrors.reg_close_at) {
+                          setEditErrors((p) => ({ ...p, reg_close_at: '' }));
+                        }
+                      }}
+                      className={`w-full rounded-xl border px-3.5 py-2 text-sm focus:outline-none ${
+                        editErrors.reg_close_at
+                          ? 'border-rose-400 focus:border-rose-500'
+                          : 'border-slate-300 focus:border-indigo-600'
+                      }`}
                     />
+                    {editErrors.reg_close_at && (
+                      <p className="mt-1 text-xs font-medium text-rose-600">
+                        {editErrors.reg_close_at}
+                      </p>
+                    )}
                   </div>
                   <div>
                     <label className="mb-1 block text-xs font-semibold text-slate-700">
@@ -734,13 +1268,24 @@ export function BtcSessionDetailPage() {
                     </label>
                     <input
                       type="datetime-local"
-                      required
                       value={editForm.start_at}
-                      onChange={(e) =>
-                        setEditForm({ ...editForm, start_at: e.target.value })
-                      }
-                      className="w-full rounded-xl border border-slate-300 px-3.5 py-2 text-sm focus:border-indigo-600 focus:outline-none"
+                      onChange={(e) => {
+                        setEditForm({ ...editForm, start_at: e.target.value });
+                        if (editErrors.start_at) {
+                          setEditErrors((p) => ({ ...p, start_at: '' }));
+                        }
+                      }}
+                      className={`w-full rounded-xl border px-3.5 py-2 text-sm focus:outline-none ${
+                        editErrors.start_at
+                          ? 'border-rose-400 focus:border-rose-500'
+                          : 'border-slate-300 focus:border-indigo-600'
+                      }`}
                     />
+                    {editErrors.start_at && (
+                      <p className="mt-1 text-xs font-medium text-rose-600">
+                        {editErrors.start_at}
+                      </p>
+                    )}
                   </div>
                   <div>
                     <label className="mb-1 block text-xs font-semibold text-slate-700">
@@ -748,13 +1293,22 @@ export function BtcSessionDetailPage() {
                     </label>
                     <input
                       type="datetime-local"
-                      required
                       value={editForm.end_at}
-                      onChange={(e) =>
-                        setEditForm({ ...editForm, end_at: e.target.value })
-                      }
-                      className="w-full rounded-xl border border-slate-300 px-3.5 py-2 text-sm focus:border-indigo-600 focus:outline-none"
+                      onChange={(e) => {
+                        setEditForm({ ...editForm, end_at: e.target.value });
+                        if (editErrors.end_at) setEditErrors((p) => ({ ...p, end_at: '' }));
+                      }}
+                      className={`w-full rounded-xl border px-3.5 py-2 text-sm focus:outline-none ${
+                        editErrors.end_at
+                          ? 'border-rose-400 focus:border-rose-500'
+                          : 'border-slate-300 focus:border-indigo-600'
+                      }`}
                     />
+                    {editErrors.end_at && (
+                      <p className="mt-1 text-xs font-medium text-rose-600">
+                        {editErrors.end_at}
+                      </p>
+                    )}
                   </div>
                 </div>
 

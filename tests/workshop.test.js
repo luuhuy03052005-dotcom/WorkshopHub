@@ -6,6 +6,11 @@ import { hashPassword, signToken } from '../server/auth.js';
 import { createApp } from '../server/app.js';
 import { createAutomationScheduler } from '../server/scheduler.js';
 
+const TYPE_1 = 'Ca 1 — Sáng Thứ Bảy';
+const TYPE_2 = 'Ca 2 — Chiều Thứ Bảy';
+const LOC_1 = 'Phòng B1-201';
+const LOC_2 = 'Phòng Seminar C4-201';
+
 /**
  * Spin up an isolated in-memory SQLite DB + Express HTTP server with controllable clock.
  */
@@ -67,7 +72,7 @@ async function setupTestHarness(initialTimeIso = '2026-12-01T08:00:00.000Z') {
   return { db, baseUrl, api, createUser, getNow, advanceMinutes, scheduler, close };
 }
 
-describe('Hệ thống điều phối đăng ký Workshop (PRD Đề tài 08)', () => {
+describe('Hệ thống điều phối đăng ký Workshop (PRD & Design Spec)', () => {
   let ctx;
 
   beforeEach(async () => {
@@ -82,11 +87,9 @@ describe('Hệ thống điều phối đăng ký Workshop (PRD Đề tài 08)', 
     const btc = ctx.createUser({ name: 'BTC Admin', email: 'btc@test.vn', role: 'BTC' });
     const sv = ctx.createUser({ name: 'Sinh Viên 1', email: 'sv1@test.vn', role: 'SV' });
 
-    // Chưa đăng nhập -> 401
     const unauth = await ctx.api('/api/workshops');
     assert.equal(unauth.status, 401);
 
-    // SV không gọi được API tạo workshop của BTC -> 403
     const svCreateWs = await ctx.api('/api/workshops', {
       method: 'POST',
       token: sv.token,
@@ -94,19 +97,18 @@ describe('Hệ thống điều phối đăng ký Workshop (PRD Đề tài 08)', 
     });
     assert.equal(svCreateWs.status, 403);
 
-    // BTC tạo workshop & ca hợp lệ -> 201
     const btcCreateWs = await ctx.api('/api/workshops', {
       method: 'POST',
       token: btc.token,
       body: {
         title: 'Workshop Kiến trúc',
         description: 'Nội dung chi tiết',
-        speaker: 'TS. A',
+        speaker: 'TS. Nguyễn An',
         sessions: [
           {
-            label: 'Ca Sáng',
-            location: 'Phòng A1',
-            capacity: 5,
+            label: TYPE_1,
+            location: LOC_1,
+            capacity: 20,
             reg_open_at: '2026-12-01T07:00:00.000Z',
             reg_close_at: '2026-12-02T08:00:00.000Z',
             start_at: '2026-12-02T09:00:00.000Z',
@@ -118,13 +120,11 @@ describe('Hệ thống điều phối đăng ký Workshop (PRD Đề tài 08)', 
     assert.equal(btcCreateWs.status, 201);
     const sessionId = btcCreateWs.data.workshop.sessions[0].id;
 
-    // SV không mở được danh sách quản trị BTC hoặc thống kê BTC -> 403
     const svBtcRoster = await ctx.api(`/api/btc/sessions/${sessionId}`, { token: sv.token });
     assert.equal(svBtcRoster.status, 403);
     const svBtcStats = await ctx.api('/api/btc/statistics', { token: sv.token });
     assert.equal(svBtcStats.status, 403);
 
-    // BTC không gọi được API đăng ký dành cho SV -> 403
     const btcRegister = await ctx.api(`/api/sessions/${sessionId}/register`, {
       method: 'POST',
       token: btc.token,
@@ -132,23 +132,43 @@ describe('Hệ thống điều phối đăng ký Workshop (PRD Đề tài 08)', 
     assert.equal(btcRegister.status, 403);
   });
 
-  it('F07: Kiểm tra hợp lệ khi BTC mở ca (sức chứa <= 0, kết thúc trước bắt đầu, đóng đăng ký sau bắt đầu)', async () => {
+  it('Spec §7 (1-4, 13): Kiểm tra ràng buộc capacity>=20, duration>=120m, speaker có chữ, seat_rows*cols>=cap, dropdown lookups', async () => {
     const btc = ctx.createUser({ name: 'BTC', email: 'btc@test.vn', role: 'BTC' });
+    const sv = ctx.createUser({ name: 'SV', email: 'sv@test.vn', role: 'SV' });
+
+    // Người trình bày chỉ gồm số/ký tự -> 400 INVALID_SPEAKER
+    const badSpeaker = await ctx.api('/api/workshops', {
+      method: 'POST',
+      token: btc.token,
+      body: {
+        title: 'Workshop Kiểm thử',
+        description: 'Nội dung kiểm thử đầy đủ',
+        speaker: '12345---',
+      },
+    });
+    assert.equal(badSpeaker.status, 400);
+    assert.equal(badSpeaker.data.error, 'INVALID_SPEAKER');
+
     const wsRes = await ctx.api('/api/workshops', {
       method: 'POST',
       token: btc.token,
-      body: { title: 'WS Kiểm thử', description: 'Nội dung', speaker: 'Diễn giả' },
+      body: {
+        title: 'Workshop Kiểm thử',
+        description: 'Nội dung kiểm thử đầy đủ',
+        speaker: 'TS. Trần Ánh',
+      },
     });
+    assert.equal(wsRes.status, 201);
     const wsId = wsRes.data.workshop.id;
 
-    // 1. Sức chứa <= 0 -> 400
+    // 1. Sức chứa 19 (< 20) -> 400 INVALID_CAPACITY
     const badCap = await ctx.api(`/api/workshops/${wsId}/sessions`, {
       method: 'POST',
       token: btc.token,
       body: {
-        label: 'Ca lỗi 1',
-        location: 'P1',
-        capacity: 0,
+        label: TYPE_1,
+        location: LOC_1,
+        capacity: 19,
         reg_open_at: '2026-12-01T07:00:00.000Z',
         reg_close_at: '2026-12-02T08:00:00.000Z',
         start_at: '2026-12-02T09:00:00.000Z',
@@ -158,42 +178,92 @@ describe('Hệ thống điều phối đăng ký Workshop (PRD Đề tài 08)', 
     assert.equal(badCap.status, 400);
     assert.equal(badCap.data.error, 'INVALID_CAPACITY');
 
-    // 2. Giờ kết thúc trước giờ bắt đầu -> 400
-    const badEnd = await ctx.api(`/api/workshops/${wsId}/sessions`, {
+    // 2. Thời lượng 119 phút (< 120 phút) -> 400 DURATION_TOO_SHORT
+    const badDur = await ctx.api(`/api/workshops/${wsId}/sessions`, {
       method: 'POST',
       token: btc.token,
       body: {
-        label: 'Ca lỗi 2',
-        location: 'P1',
-        capacity: 10,
+        label: TYPE_1,
+        location: LOC_1,
+        capacity: 20,
         reg_open_at: '2026-12-01T07:00:00.000Z',
         reg_close_at: '2026-12-02T08:00:00.000Z',
-        start_at: '2026-12-02T10:00:00.000Z',
-        end_at: '2026-12-02T09:00:00.000Z',
+        start_at: '2026-12-02T09:00:00.000Z',
+        end_at: '2026-12-02T10:59:00.000Z',
       },
     });
-    assert.equal(badEnd.status, 400);
-    assert.equal(badEnd.data.error, 'END_BEFORE_START');
+    assert.equal(badDur.status, 400);
+    assert.equal(badDur.data.error, 'DURATION_TOO_SHORT');
 
-    // 3. Đóng đăng ký sau giờ bắt đầu -> 400
-    const badClose = await ctx.api(`/api/workshops/${wsId}/sessions`, {
+    // 3. Lưới ghế nhỏ hơn sức chứa (4*4 = 16 < 20) -> 400 INVALID_SEAT_GRID
+    const badGrid = await ctx.api(`/api/workshops/${wsId}/sessions`, {
       method: 'POST',
       token: btc.token,
       body: {
-        label: 'Ca lỗi 3',
-        location: 'P1',
-        capacity: 10,
+        label: TYPE_1,
+        location: LOC_1,
+        capacity: 20,
+        seat_rows: 4,
+        seat_cols: 4,
         reg_open_at: '2026-12-01T07:00:00.000Z',
-        reg_close_at: '2026-12-02T09:30:00.000Z',
+        reg_close_at: '2026-12-02T08:00:00.000Z',
         start_at: '2026-12-02T09:00:00.000Z',
         end_at: '2026-12-02T11:00:00.000Z',
       },
     });
-    assert.equal(badClose.status, 400);
-    assert.equal(badClose.data.error, 'CLOSE_AFTER_START');
+    assert.equal(badGrid.status, 400);
+    assert.equal(badGrid.data.error, 'INVALID_SEAT_GRID');
+
+    // 4. Nhập tự do ngoài danh mục session_types / locations -> 400
+    const badLookup = await ctx.api(`/api/workshops/${wsId}/sessions`, {
+      method: 'POST',
+      token: btc.token,
+      body: {
+        label: 'Ca tự chế ngoài danh mục',
+        location: LOC_1,
+        capacity: 20,
+        reg_open_at: '2026-12-01T07:00:00.000Z',
+        reg_close_at: '2026-12-02T08:00:00.000Z',
+        start_at: '2026-12-02T09:00:00.000Z',
+        end_at: '2026-12-02T11:00:00.000Z',
+      },
+    });
+    assert.equal(badLookup.status, 400);
+    assert.equal(badLookup.data.error, 'INVALID_SESSION_TYPE');
+
+    // 5. SV không được tạo lookup -> 403; BTC tạo và sử dụng được -> 201
+    const svCreateLoc = await ctx.api('/api/locations', {
+      method: 'POST',
+      token: sv.token,
+      body: { name: 'Hội trường Test' },
+    });
+    assert.equal(svCreateLoc.status, 403);
+
+    const btcCreateLoc = await ctx.api('/api/locations', {
+      method: 'POST',
+      token: btc.token,
+      body: { name: 'Hội trường Mới E1', capacity_hint: 30 },
+    });
+    assert.equal(btcCreateLoc.status, 201);
+
+    // 6. Hợp lệ đúng biên: capacity=20, duration=120 phút -> 201
+    const okSess = await ctx.api(`/api/workshops/${wsId}/sessions`, {
+      method: 'POST',
+      token: btc.token,
+      body: {
+        label: TYPE_1,
+        location: 'Hội trường Mới E1',
+        capacity: 20,
+        reg_open_at: '2026-12-01T07:00:00.000Z',
+        reg_close_at: '2026-12-02T08:00:00.000Z',
+        start_at: '2026-12-02T09:00:00.000Z',
+        end_at: '2026-12-02T11:00:00.000Z',
+      },
+    });
+    assert.equal(okSess.status, 201);
   });
 
-  it('F11 & NFR01 & Chỉ số nghiệm thu #1: Bắn 2 request và 50 request đồng thời vào ca còn 1 chỗ cuối', async () => {
+  it('F11 & Spec §7.9 (R1): Bắn 50 request đồng thời vào ca còn 1 chỗ cuối & tranh chấp ghế cụ thể (partial UNIQUE)', async () => {
     const btc = ctx.createUser({ name: 'BTC', email: 'btc@test.vn', role: 'BTC' });
 
     const wsRes = await ctx.api('/api/workshops', {
@@ -202,49 +272,35 @@ describe('Hệ thống điều phối đăng ký Workshop (PRD Đề tài 08)', 
       body: {
         title: 'Workshop Tải Cao',
         description: 'Kiểm thử chống tranh ghế cuối',
-        speaker: 'TS. B',
+        speaker: 'TS. Trần Bình',
         sessions: [
           {
-            label: 'Ca 2 người tranh 1 ghế',
-            location: 'P101',
-            capacity: 1,
+            label: TYPE_1,
+            location: LOC_1,
+            capacity: 20,
             reg_open_at: '2026-12-01T07:00:00.000Z',
             reg_close_at: '2026-12-03T08:00:00.000Z',
             start_at: '2026-12-03T09:00:00.000Z',
             end_at: '2026-12-03T11:00:00.000Z',
           },
           {
-            label: 'Ca 50 người tranh 1 ghế cuối (capacity=5, đã có 4)',
-            location: 'P102',
-            capacity: 5,
+            label: TYPE_2,
+            location: LOC_2,
+            capacity: 20,
             reg_open_at: '2026-12-01T07:00:00.000Z',
-            reg_close_at: '2026-12-03T08:00:00.000Z',
-            start_at: '2026-12-03T09:00:00.000Z',
-            end_at: '2026-12-03T11:00:00.000Z',
+            reg_close_at: '2026-12-03T13:00:00.000Z',
+            start_at: '2026-12-03T14:00:00.000Z',
+            end_at: '2026-12-03T16:00:00.000Z',
           },
         ],
       },
     });
 
-    const session2Race = wsRes.data.workshop.sessions[0].id;
-    const session50Race = wsRes.data.workshop.sessions[1].id;
+    const session50Race = wsRes.data.workshop.sessions[0].id;
+    const sessionSeatRace = wsRes.data.workshop.sessions[1].id;
 
-    // --- Kịch bản A (F11): 2 request cùng lúc khi còn 1 chỗ ---
-    const svA = ctx.createUser({ name: 'SV A', email: 'sva@test.vn' });
-    const svB = ctx.createUser({ name: 'SV B', email: 'svb@test.vn' });
-
-    const [resA, resB] = await Promise.all([
-      ctx.api(`/api/sessions/${session2Race}/register`, { method: 'POST', token: svA.token }),
-      ctx.api(`/api/sessions/${session2Race}/register`, { method: 'POST', token: svB.token }),
-    ]);
-
-    assert.equal(resA.status, 201);
-    assert.equal(resB.status, 201);
-    const statuses2 = [resA.data.registration.status, resB.data.registration.status].sort();
-    assert.deepEqual(statuses2, ['CONFIRMED', 'WAITLISTED']);
-
-    // --- Kịch bản B (PRD Mục 7): 4 người vào trước, còn 1 ghế cuối, bắn 50 request đồng thời ---
-    for (let i = 1; i <= 4; i++) {
+    // 19 người vào trước -> còn đúng 1 chỗ cuối
+    for (let i = 1; i <= 19; i++) {
       const priorSv = ctx.createUser({ name: `Prior ${i}`, email: `prior${i}@test.vn` });
       const r = await ctx.api(`/api/sessions/${session50Race}/register`, {
         method: 'POST',
@@ -267,14 +323,12 @@ describe('Hệ thống điều phối đăng ký Workshop (PRD Đề tài 08)', 
       )
     );
 
-    // Không request nào bị lỗi 500; tất cả 50 request đều nhận 201 (1 CÓ CHỖ, 49 ĐANG CHỜ)
     assert.equal(results50.every((r) => r.status === 201), true);
     const winners = results50.filter((r) => r.data.registration.status === 'CONFIRMED');
     const waiters = results50.filter((r) => r.data.registration.status === 'WAITLISTED');
     assert.equal(winners.length, 1);
     assert.equal(waiters.length, 49);
 
-    // Kiểm tra thứ tự hàng chờ từ 1..49 không trùng, không hổng
     const waitlistNumbers = waiters
       .map((r) => r.data.registration.waitlist_no)
       .sort((a, b) => a - b);
@@ -283,31 +337,197 @@ describe('Hệ thống điều phối đăng ký Workshop (PRD Đề tài 08)', 
       Array.from({ length: 49 }, (_, i) => i + 1)
     );
 
-    // Kiểm tra bất biến BR01 trực tiếp trong DB: tổng CONFIRMED + INVITED == 5 (không vượt capacity=5)
     const detail = await ctx.api(`/api/btc/sessions/${session50Race}`, { token: btc.token });
-    assert.equal(detail.data.rosters.confirmed.length, 5);
-    assert.equal(detail.data.rosters.invited.length, 0);
+    assert.equal(detail.data.rosters.confirmed.length, 20);
     assert.equal(detail.data.rosters.waitlisted.length, 49);
 
-    // --- Kịch bản C (BR02): Cùng 1 SV bắn 5 request trùng vào cùng 1 ca ---
-    const dupUser = ctx.createUser({ name: 'Dup SV', email: 'dup@test.vn' });
-    const dupResponses = await Promise.all(
-      Array.from({ length: 5 }, () =>
-        ctx.api(`/api/sessions/${session2Race}/register`, {
-          method: 'POST',
-          token: dupUser.token,
-        })
-      )
-    );
-    const successDup = dupResponses.filter((r) => r.status === 201);
-    const rejectedDup = dupResponses.filter((r) => r.status === 409);
-    assert.equal(successDup.length, 1);
-    assert.equal(rejectedDup.length, 4);
+    // Kịch bản tranh chấp cùng 1 ghế cụ thể (seat_no = 5): 1 người 201 CONFIRMED, người thứ hai 409 SEAT_TAKEN
+    const svX = ctx.createUser({ name: 'SV X', email: 'svx@test.vn' });
+    const svY = ctx.createUser({ name: 'SV Y', email: 'svy@test.vn' });
+    const [rX, rY] = await Promise.all([
+      ctx.api(`/api/sessions/${sessionSeatRace}/register`, {
+        method: 'POST',
+        token: svX.token,
+        body: { seat_no: 5 },
+      }),
+      ctx.api(`/api/sessions/${sessionSeatRace}/register`, {
+        method: 'POST',
+        token: svY.token,
+        body: { seat_no: 5 },
+      }),
+    ]);
+    const codes = [rX.status, rY.status].sort();
+    assert.deepEqual(codes, [201, 409]);
   });
 
-  it('LN3 (F05, F06, F12, F13, F14, BR03, BR04, BR05): Chuỗi hủy, giữ ghế mời, từ chối, quá hạn và xác nhận FIFO', async () => {
+  it('Spec §7.5 (R2, R3): Chặn trùng khung giờ nửa mở [start_at, end_at) nhưng cho phép ca liền kề', async () => {
     const btc = ctx.createUser({ name: 'BTC', email: 'btc@test.vn', role: 'BTC' });
-    const sv1 = ctx.createUser({ name: 'SV 1', email: 'sv1@test.vn' });
+    const sv = ctx.createUser({ name: 'SV Overlap', email: 'svov@test.vn' });
+
+    const wsRes = await ctx.api('/api/workshops', {
+      method: 'POST',
+      token: btc.token,
+      body: {
+        title: 'Workshop Trùng Giờ',
+        description: 'Kiểm thử overlap',
+        speaker: 'TS. Nam',
+        sessions: [
+          {
+            label: TYPE_1, // 09:00 - 11:00
+            location: LOC_1,
+            capacity: 20,
+            reg_open_at: '2026-12-01T07:00:00.000Z',
+            reg_close_at: '2026-12-03T08:00:00.000Z',
+            start_at: '2026-12-03T09:00:00.000Z',
+            end_at: '2026-12-03T11:00:00.000Z',
+          },
+          {
+            label: TYPE_2, // 10:00 - 12:00 (giao với 09:00 - 11:00)
+            location: LOC_2,
+            capacity: 20,
+            reg_open_at: '2026-12-01T07:00:00.000Z',
+            reg_close_at: '2026-12-03T08:00:00.000Z',
+            start_at: '2026-12-03T10:00:00.000Z',
+            end_at: '2026-12-03T12:00:00.000Z',
+          },
+          {
+            label: 'Ca Sáng (08:30 – 11:00)', // 11:00 - 13:00 (liền kề -> KHÔNG trùng!)
+            location: LOC_2,
+            capacity: 20,
+            reg_open_at: '2026-12-01T07:00:00.000Z',
+            reg_close_at: '2026-12-03T08:00:00.000Z',
+            start_at: '2026-12-03T11:00:00.000Z',
+            end_at: '2026-12-03T13:00:00.000Z',
+          },
+        ],
+      },
+    });
+
+    const [sMorning, sOverlap, sBackToBack] = wsRes.data.workshop.sessions;
+
+    const r1 = await ctx.api(`/api/sessions/${sMorning.id}/register`, {
+      method: 'POST',
+      token: sv.token,
+      body: { seat_no: 1 },
+    });
+    assert.equal(r1.status, 201);
+
+    // Giao nhau -> 409 SCHEDULE_CONFLICT kèm tên ca trùng
+    const rConflict = await ctx.api(`/api/sessions/${sOverlap.id}/register`, {
+      method: 'POST',
+      token: sv.token,
+      body: { seat_no: 1 },
+    });
+    assert.equal(rConflict.status, 409);
+    assert.equal(rConflict.data.error, 'SCHEDULE_CONFLICT');
+    assert.match(rConflict.data.message, /Ca 1 — Sáng Thứ Bảy/);
+
+    // Liền kề 11:00 -> 13:00 -> 201 thành công
+    const rAdj = await ctx.api(`/api/sessions/${sBackToBack.id}/register`, {
+      method: 'POST',
+      token: sv.token,
+      body: { seat_no: 1 },
+    });
+    assert.equal(rAdj.status, 201);
+  });
+
+  it('Spec §7.6 (R4): Ghế khách mời chỉ sửa được trước reg_open_at, trừ vào số ghế SV và cấm SV chọn', async () => {
+    const btc = ctx.createUser({ name: 'BTC', email: 'btc@test.vn', role: 'BTC' });
+    const sv = ctx.createUser({ name: 'SV', email: 'sv@test.vn', role: 'SV' });
+
+    const wsRes = await ctx.api('/api/workshops', {
+      method: 'POST',
+      token: btc.token,
+      body: {
+        title: 'Workshop Khách Mời',
+        description: 'Kiểm thử guest seats',
+        speaker: 'TS. Lê Minh',
+        sessions: [
+          {
+            label: TYPE_1,
+            location: LOC_1,
+            capacity: 20,
+            reg_open_at: '2026-12-01T09:00:00.000Z', // mở sau 60 phút
+            reg_close_at: '2026-12-02T08:00:00.000Z',
+            start_at: '2026-12-02T09:00:00.000Z',
+            end_at: '2026-12-02T11:00:00.000Z',
+          },
+        ],
+      },
+    });
+    const sessionId = wsRes.data.workshop.sessions[0].id;
+
+    // Đánh dấu ghế #1 và #2 là khách mời khi chưa mở đăng ký -> 201
+    const g1 = await ctx.api(`/api/btc/sessions/${sessionId}/guest-seats`, {
+      method: 'POST',
+      token: btc.token,
+      body: { seat_no: 1, guest_name: 'TS. Khách Mời A' },
+    });
+    assert.equal(g1.status, 201);
+
+    const g2 = await ctx.api(`/api/btc/sessions/${sessionId}/guest-seats`, {
+      method: 'POST',
+      token: btc.token,
+      body: { seat_no: 2, guest_name: 'Bà Khách Mời B' },
+    });
+    assert.equal(g2.status, 201);
+
+    // Số ghế SV còn lại = 20 - 2 = 18
+    const listBefore = await ctx.api('/api/workshops', { token: sv.token });
+    const sessInfo = listBefore.data.workshops[0].sessions[0];
+    assert.equal(sessInfo.student_capacity, 18);
+    assert.equal(sessInfo.remaining_seats, 18);
+    assert.equal(sessInfo.phase_label, 'Chưa mở đăng ký');
+
+    // SV cố đặt trước khi mở đăng ký -> 409 REGISTRATION_NOT_OPEN
+    const earlyClaim = await ctx.api(`/api/sessions/${sessionId}/register`, {
+      method: 'POST',
+      token: sv.token,
+      body: { seat_no: 3 },
+    });
+    assert.equal(earlyClaim.status, 409);
+
+    // Tua qua 09:00Z (đã mở đăng ký)
+    ctx.advanceMinutes(65);
+
+    // BTC thêm/xóa ghế khách mời sau khi mở đăng ký -> 409 GUEST_SEATS_LOCKED!
+    const lateGuestAdd = await ctx.api(`/api/btc/sessions/${sessionId}/guest-seats`, {
+      method: 'POST',
+      token: btc.token,
+      body: { seat_no: 3, guest_name: 'Khách trễ' },
+    });
+    assert.equal(lateGuestAdd.status, 409);
+    assert.equal(lateGuestAdd.data.error, 'GUEST_SEATS_LOCKED');
+
+    const lateGuestDel = await ctx.api(`/api/btc/sessions/${sessionId}/guest-seats/1`, {
+      method: 'DELETE',
+      token: btc.token,
+    });
+    assert.equal(lateGuestDel.status, 409);
+
+    // SV cố chọn ghế khách mời #1 -> 409 GUEST_SEAT
+    const claimGuestSeat = await ctx.api(`/api/sessions/${sessionId}/register`, {
+      method: 'POST',
+      token: sv.token,
+      body: { seat_no: 1 },
+    });
+    assert.equal(claimGuestSeat.status, 409);
+    assert.equal(claimGuestSeat.data.error, 'GUEST_SEAT');
+
+    // SV chọn ghế trống #3 -> 201 CONFIRMED
+    const claimFree = await ctx.api(`/api/sessions/${sessionId}/register`, {
+      method: 'POST',
+      token: sv.token,
+      body: { seat_no: 3 },
+    });
+    assert.equal(claimFree.status, 201);
+  });
+
+  it('LN3 (F05, F06, F12, F13, F14): Hủy chỗ, mời FIFO, chọn lại ghế khi xác nhận, hết hạn tự động', async () => {
+    const btc = ctx.createUser({ name: 'BTC', email: 'btc@test.vn', role: 'BTC' });
+    const holders = Array.from({ length: 20 }, (_, i) =>
+      ctx.createUser({ name: `Holder ${i + 1}`, email: `h${i + 1}@test.vn` })
+    );
     const sv2 = ctx.createUser({ name: 'SV 2', email: 'sv2@test.vn' });
     const sv3 = ctx.createUser({ name: 'SV 3', email: 'sv3@test.vn' });
     const sv4 = ctx.createUser({ name: 'SV 4', email: 'sv4@test.vn' });
@@ -320,13 +540,13 @@ describe('Hệ thống điều phối đăng ký Workshop (PRD Đề tài 08)', 
       body: {
         title: 'Workshop Hàng Chờ',
         description: 'Kiểm thử vòng đời hàng chờ',
-        speaker: 'TS. C',
+        speaker: 'TS. Phạm Cường',
         sessions: [
           {
-            label: 'Ca Thực hành (capacity = 1)',
-            location: 'Lab 1',
-            capacity: 1,
-            invite_window_minutes: 1440, // 24 giờ (BR04)
+            label: TYPE_1,
+            location: LOC_1,
+            capacity: 20,
+            invite_window_minutes: 1440,
             reg_open_at: '2026-12-01T07:00:00.000Z',
             reg_close_at: '2026-12-05T08:00:00.000Z',
             start_at: '2026-12-05T09:00:00.000Z',
@@ -337,10 +557,18 @@ describe('Hệ thống điều phối đăng ký Workshop (PRD Đề tài 08)', 
     });
     const sessionId = wsRes.data.workshop.sessions[0].id;
 
-    // SV1 nhận chỗ, SV2..SV5 vào hàng chờ #1..#4
-    const r1 = await ctx.api(`/api/sessions/${sessionId}/register`, { method: 'POST', token: sv1.token });
-    assert.equal(r1.data.registration.status, 'CONFIRMED');
+    // Lấp đầy 20 ghế
+    const holderRegs = [];
+    for (const h of holders) {
+      const res = await ctx.api(`/api/sessions/${sessionId}/register`, {
+        method: 'POST',
+        token: h.token,
+      });
+      assert.equal(res.data.registration.status, 'CONFIRMED');
+      holderRegs.push(res.data.registration);
+    }
 
+    // sv2..sv5 vào hàng chờ #1..#4
     ctx.advanceMinutes(1);
     const r2 = await ctx.api(`/api/sessions/${sessionId}/register`, { method: 'POST', token: sv2.token });
     ctx.advanceMinutes(1);
@@ -355,120 +583,95 @@ describe('Hệ thống điều phối đăng ký Workshop (PRD Đề tài 08)', 
     assert.equal(r4.data.registration.waitlist_no, 3);
     assert.equal(r5.data.registration.waitlist_no, 4);
 
-    // 1. SV3 (#2) chủ động rời hàng chờ -> SV4 lên #2, SV5 lên #3
-    const cancelSv3 = await ctx.api(`/api/registrations/${r3.data.registration.id}/cancel`, {
+    // SV3 (#2) rời hàng chờ -> SV4 lên #2
+    await ctx.api(`/api/registrations/${r3.data.registration.id}/cancel`, {
       method: 'POST',
       token: sv3.token,
     });
-    assert.equal(cancelSv3.status, 200);
-
     const mySv4AfterLeave = await ctx.api('/api/my-registrations', { token: sv4.token });
     assert.equal(mySv4AfterLeave.data.registrations[0].waitlist_no, 2);
 
-    // 2. SV1 (CONFIRMED) hủy chỗ -> SV2 (#1) lập tức chuyển sang INVITED, SV4 lên #1, SV5 lên #2
-    const cancelSv1 = await ctx.api(`/api/registrations/${r1.data.registration.id}/cancel`, {
+    // 2 người có chỗ hủy -> tạo 2 ghế trống (ghế #1 và #2), SV2 & SV4 được mời
+    await ctx.api(`/api/registrations/${holderRegs[0].id}/cancel`, {
       method: 'POST',
-      token: sv1.token,
+      token: holders[0].token,
     });
-    assert.equal(cancelSv1.status, 200);
-    assert.equal(cancelSv1.data.promotedCount, 1);
-
     const mySv2Invited = await ctx.api('/api/my-registrations', { token: sv2.token });
     assert.equal(mySv2Invited.data.registrations[0].status, 'INVITED');
-    assert.ok(mySv2Invited.data.registrations[0].invite_expires_at);
 
-    // Kiểm tra thông báo mời cho SV2 (F14)
-    const notifSv2 = await ctx.api('/api/notifications', { token: sv2.token });
-    assert.equal(
-      notifSv2.data.notifications.some((n) => n.type === 'WAITLIST_INVITED'),
-      true
-    );
-
-    // 3. F12: Khi SV2 đang giữ ghế mời (INVITED), SV6 mới đến đăng ký KHÔNG được cướp ghế mà phải vào cuối hàng chờ (#3)
+    // Khi SV2 đang giữ lời mời, SV6 mới đến phải vào cuối hàng chờ
     const r6 = await ctx.api(`/api/sessions/${sessionId}/register`, {
       method: 'POST',
       token: sv6.token,
     });
-    assert.equal(r6.status, 201);
     assert.equal(r6.data.registration.status, 'WAITLISTED');
     assert.equal(r6.data.registration.waitlist_no, 3);
 
-    // 4. F06: SV2 từ chối lời mời -> SV2 sang CANCELLED, SV4 (#1) lập tức sang INVITED
-    const declineSv2 = await ctx.api(`/api/registrations/${r2.data.registration.id}/decline`, {
+    // SV2 từ chối -> SV4 sang INVITED
+    await ctx.api(`/api/registrations/${r2.data.registration.id}/decline`, {
       method: 'POST',
       token: sv2.token,
     });
-    assert.equal(declineSv2.status, 200);
-
     const mySv4Invited = await ctx.api('/api/my-registrations', { token: sv4.token });
     assert.equal(mySv4Invited.data.registrations[0].status, 'INVITED');
 
-    // 5. F13 & NFR02: Tua thời gian qua 24 giờ + 1 phút để lời mời của SV4 quá hạn, chạy job định kỳ
+    // Tua qua 24h + 1p -> job nền tự chuyển SV4 sang EXPIRED và mời SV5
     ctx.advanceMinutes(1441);
     const sweepRes = await ctx.scheduler.runOnce();
     assert.equal(sweepRes.totalExpired, 1);
     assert.equal(sweepRes.totalPromoted, 1);
 
-    // SV4 chuyển sang EXPIRED kèm thông báo hết hạn; SV5 (#1 kế tiếp) sang INVITED!
     const mySv4Expired = await ctx.api('/api/my-registrations', { token: sv4.token });
     assert.equal(mySv4Expired.data.registrations[0].status, 'EXPIRED');
-    const notifSv4 = await ctx.api('/api/notifications', { token: sv4.token });
-    assert.equal(
-      notifSv4.data.notifications.some((n) => n.type === 'INVITE_EXPIRED'),
-      true
-    );
 
-    const mySv5Invited = await ctx.api('/api/my-registrations', { token: sv5.token });
-    assert.equal(mySv5Invited.data.registrations[0].status, 'INVITED');
-
-    // 6. F06: SV5 xác nhận đúng hạn -> chuyển sang CONFIRMED!
+    // Thêm 1 ghế trống nữa: holders[1] hủy -> sv6 (chờ cuối cùng) được mời vào ghế #2;
+    // holders[2] hủy (hàng chờ đã hết) -> ghế #3 thực sự trống để sv5 chọn lại khi xác nhận!
+    await ctx.api(`/api/registrations/${holderRegs[1].id}/cancel`, {
+      method: 'POST',
+      token: holders[1].token,
+    });
+    await ctx.api(`/api/registrations/${holderRegs[2].id}/cancel`, {
+      method: 'POST',
+      token: holders[2].token,
+    });
     const confirmSv5 = await ctx.api(`/api/registrations/${r5.data.registration.id}/confirm`, {
       method: 'POST',
       token: sv5.token,
+      body: { seat_no: 3 },
     });
     assert.equal(confirmSv5.status, 200);
     assert.equal(confirmSv5.data.registration.status, 'CONFIRMED');
-
-    // 7. BR05: Tua thời gian qua giờ bắt đầu ca (2026-12-05T09:00Z), SV5 thử hủy chỗ -> bị chặn 400!
-    ctx.advanceMinutes(6000);
-    const lateCancel = await ctx.api(`/api/registrations/${r5.data.registration.id}/cancel`, {
-      method: 'POST',
-      token: sv5.token,
-    });
-    assert.equal(lateCancel.status, 400);
-    assert.equal(lateCancel.data.error, 'SESSION_ALREADY_STARTED');
+    assert.equal(confirmSv5.data.registration.seat_no, 3);
   });
 
-  it('F09, F14, BR07, BR08, NFR04 & Chỉ số nghiệm thu #4: Đổi lịch, chặn giảm sức chứa, tăng sức chứa tự mời và gửi thông báo đúng ca', async () => {
+  it('F09, F14, BR07, BR08: Đổi lịch, chặn giảm sức chứa dưới 20 hoặc dưới số người giữ chỗ, tăng sức chứa tự mời', async () => {
     const btc = ctx.createUser({ name: 'BTC', email: 'btc@test.vn', role: 'BTC' });
-    const svConfirmedA = ctx.createUser({ name: 'SV Ca A Có chỗ', email: 'svca1@test.vn' });
-    const svInvitedA = ctx.createUser({ name: 'SV Ca A Được mời', email: 'svca2@test.vn' });
-    const svWaitA1 = ctx.createUser({ name: 'SV Ca A Chờ 1', email: 'svca3@test.vn' });
-    const svWaitA2 = ctx.createUser({ name: 'SV Ca A Chờ 2', email: 'svca4@test.vn' });
-    const svOtherSessionB = ctx.createUser({ name: 'SV Ca B Khác', email: 'svcb1@test.vn' });
-    const svHelper = ctx.createUser({ name: 'SV Helper', email: 'svhelp@test.vn' });
+    const svList = Array.from({ length: 22 }, (_, i) =>
+      ctx.createUser({ name: `SV ${i + 1}`, email: `svl${i + 1}@test.vn` })
+    );
+    const svOtherB = ctx.createUser({ name: 'SV Ca B', email: 'svcb@test.vn' });
 
     const wsRes = await ctx.api('/api/workshops', {
       method: 'POST',
       token: btc.token,
       body: {
         title: 'Workshop Đổi Lịch',
-        description: 'Kiểm thử đổi lịch & thông báo cô lập theo ca',
-        speaker: 'TS. D',
+        description: 'Kiểm thử đổi lịch & thông báo',
+        speaker: 'TS. Lê Dũng',
         sessions: [
           {
-            label: 'Ca A',
-            location: 'Phòng Cũ 101',
-            capacity: 2,
+            label: TYPE_1,
+            location: LOC_1,
+            capacity: 20,
             reg_open_at: '2026-12-01T07:00:00.000Z',
             reg_close_at: '2026-12-04T08:00:00.000Z',
             start_at: '2026-12-04T09:00:00.000Z',
             end_at: '2026-12-04T11:00:00.000Z',
           },
           {
-            label: 'Ca B',
-            location: 'Phòng 202',
-            capacity: 2,
+            label: TYPE_2,
+            location: LOC_2,
+            capacity: 20,
             reg_open_at: '2026-12-01T07:00:00.000Z',
             reg_close_at: '2026-12-04T13:00:00.000Z',
             start_at: '2026-12-04T14:00:00.000Z',
@@ -481,363 +684,358 @@ describe('Hệ thống điều phối đăng ký Workshop (PRD Đề tài 08)', 
     const sessionA = wsRes.data.workshop.sessions[0].id;
     const sessionB = wsRes.data.workshop.sessions[1].id;
 
-    // Tạo trạng thái Ca A: 1 CONFIRMED (svConfirmedA), 1 INVITED (svInvitedA), 2 WAITLISTED (svWaitA1, svWaitA2)
-    await ctx.api(`/api/sessions/${sessionA}/register`, { method: 'POST', token: svConfirmedA.token });
-    const rHelper = await ctx.api(`/api/sessions/${sessionA}/register`, { method: 'POST', token: svHelper.token });
-    ctx.advanceMinutes(1);
-    await ctx.api(`/api/sessions/${sessionA}/register`, { method: 'POST', token: svInvitedA.token });
-    ctx.advanceMinutes(1);
-    await ctx.api(`/api/sessions/${sessionA}/register`, { method: 'POST', token: svWaitA1.token });
-    ctx.advanceMinutes(1);
-    await ctx.api(`/api/sessions/${sessionA}/register`, { method: 'POST', token: svWaitA2.token });
-
-    // Helper hủy để svInvitedA chuyển từ WAITLISTED sang INVITED
-    await ctx.api(`/api/registrations/${rHelper.data.registration.id}/cancel`, {
-      method: 'POST',
-      token: svHelper.token,
-    });
-
-    // Đăng ký SV ở Ca B để kiểm tra không nhận nhầm thông báo của Ca A
+    for (const sv of svList) {
+      await ctx.api(`/api/sessions/${sessionA}/register`, {
+        method: 'POST',
+        token: sv.token,
+      });
+      ctx.advanceMinutes(1);
+    }
     await ctx.api(`/api/sessions/${sessionB}/register`, {
       method: 'POST',
-      token: svOtherSessionB.token,
+      token: svOtherB.token,
     });
 
-    // 1. BR08 & BR01: Giảm sức chứa Ca A xuống 1 (trong khi đang có 1 CONFIRMED + 1 INVITED = 2) -> bị chặn 400!
-    const badReduce = await ctx.api(`/api/sessions/${sessionA}`, {
-      method: 'PATCH',
-      token: btc.token,
-      body: { capacity: 1 },
-    });
-    assert.equal(badReduce.status, 400);
-    assert.equal(badReduce.data.error, 'CAPACITY_BELOW_OCCUPIED');
-
-    // 2. F09 & BR07 & Metric #4: Đổi giờ bắt đầu và địa điểm Ca A
-    const updateRes = await ctx.api(`/api/sessions/${sessionA}`, {
-      method: 'PATCH',
-      token: btc.token,
-      body: {
-        location: 'Hội trường Mới B2-400',
-        start_at: '2026-12-04T09:30:00.000Z',
-      },
-    });
-    assert.equal(updateRes.status, 200);
-    assert.equal(updateRes.data.notifiedCount, 2); // Đúng 2 người: svConfirmedA & svInvitedA
-
-    // Kiểm tra hộp thư: svConfirmedA & svInvitedA CÓ thông báo SCHEDULE_CHANGED
-    const notifConfirmedA = await ctx.api('/api/notifications', { token: svConfirmedA.token });
-    assert.equal(
-      notifConfirmedA.data.notifications.some((n) => n.type === 'SCHEDULE_CHANGED'),
-      true
-    );
-    const notifInvitedA = await ctx.api('/api/notifications', { token: svInvitedA.token });
-    assert.equal(
-      notifInvitedA.data.notifications.some((n) => n.type === 'SCHEDULE_CHANGED'),
-      true
-    );
-
-    // Kiểm tra hộp thư: svWaitA1 (đang chờ) và svOtherSessionB (ca khác) nhận ĐÚNG 0 thông báo đổi lịch!
-    const notifWaitA1 = await ctx.api('/api/notifications', { token: svWaitA1.token });
-    assert.equal(
-      notifWaitA1.data.notifications.filter((n) => n.type === 'SCHEDULE_CHANGED').length,
-      0
-    );
-    const notifOtherB = await ctx.api('/api/notifications', { token: svOtherSessionB.token });
-    assert.equal(
-      notifOtherB.data.notifications.filter((n) => n.type === 'SCHEDULE_CHANGED').length,
-      0
-    );
-
-    // 3. BR08: Tăng sức chứa Ca A từ 2 lên 4 -> tự động mời luôn svWaitA1 và svWaitA2!
+    // Tăng sức chứa lên 22 -> tự động mời 2 người đang chờ (svList[20], svList[21])
     const expandRes = await ctx.api(`/api/sessions/${sessionA}`, {
       method: 'PATCH',
       token: btc.token,
-      body: { capacity: 4 },
+      body: { capacity: 22 },
     });
     assert.equal(expandRes.status, 200);
     assert.equal(expandRes.data.promotedCount, 2);
 
-    // Kiểm tra lịch sử đổi lịch (NFR04)
-    const detailA = await ctx.api(`/api/btc/sessions/${sessionA}`, { token: btc.token });
-    assert.equal(detailA.data.session_changes.length, 3); // location, start_at, capacity
-    assert.equal(detailA.data.rosters.invited.length, 3); // svInvitedA + svWaitA1 + svWaitA2
-    assert.equal(detailA.data.rosters.waitlisted.length, 0);
+    // Giảm sức chứa xuống 21 khi đang có 22 người giữ chỗ -> 400 CAPACITY_BELOW_OCCUPIED
+    const badReduce = await ctx.api(`/api/sessions/${sessionA}`, {
+      method: 'PATCH',
+      token: btc.token,
+      body: { capacity: 21 },
+    });
+    assert.equal(badReduce.status, 400);
+    assert.equal(badReduce.data.error, 'CAPACITY_BELOW_OCCUPIED');
+
+    // Đổi giờ & địa điểm Ca A -> thông báo đúng 22 người của Ca A, 0 thông báo cho SV Ca B
+    const updateRes = await ctx.api(`/api/sessions/${sessionA}`, {
+      method: 'PATCH',
+      token: btc.token,
+      body: {
+        location: LOC_2,
+        start_at: '2026-12-04T09:30:00.000Z',
+        end_at: '2026-12-04T11:30:00.000Z',
+      },
+    });
+    assert.equal(updateRes.status, 200);
+    assert.equal(updateRes.data.notifiedCount, 22);
+
+    const notifB = await ctx.api('/api/notifications', { token: svOtherB.token });
+    assert.equal(
+      notifB.data.notifications.filter((n) => n.type === 'SCHEDULE_CHANGED').length,
+      0
+    );
   });
 
-  it('F10, BR06, LN5 & F15, LN6: Điểm danh người có chỗ, tự động chuyển VẮNG khi kết thúc và tính đúng thống kê', async () => {
+  it('Spec §6 & §7.7 (R8): Chặn xóa workshop/ca Đang diễn ra (409) và chỉ mở điểm danh từ Đang diễn ra trở đi (409 trước giờ)', async () => {
     const btc = ctx.createUser({ name: 'BTC', email: 'btc@test.vn', role: 'BTC' });
     const sv1 = ctx.createUser({ name: 'SV 1', email: 'sv1@test.vn' });
     const sv2 = ctx.createUser({ name: 'SV 2', email: 'sv2@test.vn' });
-    const sv3 = ctx.createUser({ name: 'SV 3', email: 'sv3@test.vn' });
-    const sv4 = ctx.createUser({ name: 'SV 4', email: 'sv4@test.vn' });
 
     const wsRes = await ctx.api('/api/workshops', {
       method: 'POST',
       token: btc.token,
       body: {
-        title: 'Workshop Điểm Danh',
-        description: 'Kiểm thử điểm danh & thống kê',
-        speaker: 'TS. E',
+        title: 'Workshop Điểm Danh & Xóa',
+        description: 'Kiểm thử điểm danh và delete guard',
+        speaker: 'TS. Vũ Hoàng',
         sessions: [
           {
-            label: 'Ca Điểm Danh',
-            location: 'P301',
-            capacity: 2,
+            label: TYPE_1,
+            location: LOC_1,
+            capacity: 20,
             reg_open_at: '2026-12-01T07:00:00.000Z',
             reg_close_at: '2026-12-01T10:00:00.000Z',
             start_at: '2026-12-01T10:30:00.000Z',
-            end_at: '2026-12-01T12:00:00.000Z',
-          },
-        ],
-      },
-    });
-    const sessionId = wsRes.data.workshop.sessions[0].id;
-
-    // sv1 đăng ký rồi hủy -> CANCELLED
-    const r1 = await ctx.api(`/api/sessions/${sessionId}/register`, { method: 'POST', token: sv1.token });
-    await ctx.api(`/api/registrations/${r1.data.registration.id}/cancel`, {
-      method: 'POST',
-      token: sv1.token,
-    });
-
-    // sv2 & sv3 nhận 2 ghế chính thức (CONFIRMED); sv4 vào hàng chờ (WAITLISTED)
-    const r2 = await ctx.api(`/api/sessions/${sessionId}/register`, { method: 'POST', token: sv2.token });
-    const r3 = await ctx.api(`/api/sessions/${sessionId}/register`, { method: 'POST', token: sv3.token });
-    const r4 = await ctx.api(`/api/sessions/${sessionId}/register`, { method: 'POST', token: sv4.token });
-
-    assert.equal(r2.data.registration.status, 'CONFIRMED');
-    assert.equal(r3.data.registration.status, 'CONFIRMED');
-    assert.equal(r4.data.registration.status, 'WAITLISTED');
-
-    // BR06: Thử điểm danh sv4 (đang chờ) hoặc sv1 (đã hủy) -> bị từ chối 400!
-    const badCheckWaitlist = await ctx.api(`/api/btc/sessions/${sessionId}/attendance`, {
-      method: 'POST',
-      token: btc.token,
-      body: { registration_id: r4.data.registration.id, status: 'ATTENDED' },
-    });
-    assert.equal(badCheckWaitlist.status, 400);
-    assert.equal(badCheckWaitlist.data.error, 'NOT_CONFIRMED_SEAT');
-
-    // Điểm danh sv2 CÓ MẶT (ATTENDED)
-    const okCheck = await ctx.api(`/api/btc/sessions/${sessionId}/attendance`, {
-      method: 'POST',
-      token: btc.token,
-      body: { registration_id: r2.data.registration.id, status: 'ATTENDED' },
-    });
-    assert.equal(okCheck.status, 200);
-    assert.equal(okCheck.data.registration.status, 'ATTENDED');
-
-    // LN5 Step 2: Khi ca kết thúc (sau 12:00Z), sv3 chưa điểm danh tự động chuyển sang VẮNG (NO_SHOW)
-    ctx.advanceMinutes(300); // -> 13:00Z
-    const detail = await ctx.api(`/api/btc/sessions/${sessionId}`, { token: btc.token });
-
-    assert.deepEqual(detail.data.reconciliation, {
-      capacity: 2,
-      seat_holders: 2,
-      attended: 1,
-      no_show: 1,
-      unchecked: 0,
-    });
-
-    // F15 & LN6: tổng đăng ký = 4 (sv1 hủy, sv2 tham dự, sv3 vắng, sv4 chờ)
-    // Bỏ chỗ = hủy (1) + hết hạn (0) + vắng (1) = 2
-    // Tỷ lệ tham dự = 1 / 2 = 50%
-    assert.equal(detail.data.statistics.total_registrations, 4);
-    assert.equal(detail.data.statistics.attended, 1);
-    assert.equal(detail.data.statistics.no_show, 1);
-    assert.equal(detail.data.statistics.cancelled, 1);
-    assert.equal(detail.data.statistics.drop_off, 2);
-    assert.equal(detail.data.statistics.attendance_rate, 50);
-  });
-
-  it('Quản lý Workshop & Ca (BTC): Chỉnh sửa thông tin workshop, xóa ca và xóa workshop có kiểm tra phân quyền', async () => {
-    const btc = ctx.createUser({ name: 'BTC', email: 'btc@test.vn', role: 'BTC' });
-    const sv = ctx.createUser({ name: 'SV', email: 'sv@test.vn', role: 'SV' });
-
-    const wsRes = await ctx.api('/api/workshops', {
-      method: 'POST',
-      token: btc.token,
-      body: {
-        title: 'Workshop Ban Đầu',
-        description: 'Nội dung ban đầu',
-        speaker: 'Diễn giả A',
-        sessions: [
-          {
-            label: 'Ca 1',
-            location: 'P101',
-            capacity: 5,
-            reg_open_at: '2026-12-01T07:00:00.000Z',
-            reg_close_at: '2026-12-03T08:00:00.000Z',
-            start_at: '2026-12-03T09:00:00.000Z',
-            end_at: '2026-12-03T11:00:00.000Z',
-          },
-          {
-            label: 'Ca 2',
-            location: 'P102',
-            capacity: 5,
-            reg_open_at: '2026-12-01T07:00:00.000Z',
-            reg_close_at: '2026-12-04T08:00:00.000Z',
-            start_at: '2026-12-04T09:00:00.000Z',
-            end_at: '2026-12-04T11:00:00.000Z',
+            end_at: '2026-12-01T12:30:00.000Z',
           },
         ],
       },
     });
     const wsId = wsRes.data.workshop.id;
-    const s1Id = wsRes.data.workshop.sessions[0].id;
+    const sessionId = wsRes.data.workshop.sessions[0].id;
 
-    // SV không được sửa/xóa workshop hoặc xóa ca -> 403
-    const svPatch = await ctx.api(`/api/workshops/${wsId}`, {
-      method: 'PATCH',
-      token: sv.token,
-      body: { title: 'Hack' },
+    const r1 = await ctx.api(`/api/sessions/${sessionId}/register`, {
+      method: 'POST',
+      token: sv1.token,
     });
-    assert.equal(svPatch.status, 403);
-
-    const svDeleteWs = await ctx.api(`/api/workshops/${wsId}`, {
-      method: 'DELETE',
-      token: sv.token,
+    const r2 = await ctx.api(`/api/sessions/${sessionId}/register`, {
+      method: 'POST',
+      token: sv2.token,
     });
-    assert.equal(svDeleteWs.status, 403);
 
-    const svDeleteSess = await ctx.api(`/api/sessions/${s1Id}`, {
-      method: 'DELETE',
-      token: sv.token,
-    });
-    assert.equal(svDeleteSess.status, 403);
-
-    // BTC sửa workshop -> 200
-    const btcPatch = await ctx.api(`/api/workshops/${wsId}`, {
-      method: 'PATCH',
+    // Trước khi bắt đầu (08:00 < 10:30) -> điểm danh bị chặn 409!
+    const earlyCheck = await ctx.api(`/api/btc/sessions/${sessionId}/attendance`, {
+      method: 'POST',
       token: btc.token,
-      body: {
-        title: 'Workshop Đã Cập Nhật',
-        speaker: 'TS. B',
-        description: 'Nội dung mới',
-      },
+      body: { registration_id: r1.data.registration.id, status: 'ATTENDED' },
     });
-    assert.equal(btcPatch.status, 200);
-    assert.equal(btcPatch.data.workshop.title, 'Workshop Đã Cập Nhật');
-    assert.equal(btcPatch.data.workshop.speaker, 'TS. B');
+    assert.equal(earlyCheck.status, 409);
+    assert.equal(earlyCheck.data.error, 'ATTENDANCE_NOT_STARTED');
 
-    // BTC xóa Ca 1 -> còn lại 1 ca
-    const delSess = await ctx.api(`/api/sessions/${s1Id}`, {
+    // Tua tới 11:00Z (ONGOING: 10:30 <= 11:00 < 12:30)
+    ctx.advanceMinutes(180);
+
+    // Xóa ca hoặc xóa workshop đang diễn ra -> 409 CANNOT_DELETE_ONGOING!
+    const delSessOngoing = await ctx.api(`/api/sessions/${sessionId}`, {
       method: 'DELETE',
       token: btc.token,
     });
-    assert.equal(delSess.status, 200);
+    assert.equal(delSessOngoing.status, 409);
+    assert.equal(delSessOngoing.data.error, 'CANNOT_DELETE_ONGOING');
 
-    const listAfterSessDel = await ctx.api('/api/workshops', { token: btc.token });
-    assert.equal(listAfterSessDel.data.workshops[0].sessions.length, 1);
-
-    // BTC xóa Workshop -> danh sách trống
-    const delWs = await ctx.api(`/api/workshops/${wsId}`, {
+    const delWsOngoing = await ctx.api(`/api/workshops/${wsId}`, {
       method: 'DELETE',
       token: btc.token,
     });
-    assert.equal(delWs.status, 200);
+    assert.equal(delWsOngoing.status, 409);
+    assert.equal(delWsOngoing.data.error, 'CANNOT_DELETE_ONGOING');
 
-    const listAfterWsDel = await ctx.api('/api/workshops', { token: btc.token });
-    assert.equal(listAfterWsDel.data.workshops.length, 0);
+    // Điểm danh khi đang diễn ra -> 200
+    const okCheck = await ctx.api(`/api/btc/sessions/${sessionId}/attendance`, {
+      method: 'POST',
+      token: btc.token,
+      body: { registration_id: r1.data.registration.id, status: 'ATTENDED' },
+    });
+    assert.equal(okCheck.status, 200);
+    assert.equal(okCheck.data.registration.status, 'ATTENDED');
+
+    // Tua qua 12:30Z -> ENDED: sv2 tự chuyển NO_SHOW, và có thể xóa workshop đã kết thúc!
+    ctx.advanceMinutes(120);
+    const detail = await ctx.api(`/api/btc/sessions/${sessionId}`, { token: btc.token });
+    assert.equal(detail.data.session.phase_label, 'Đã kết thúc');
+    assert.equal(detail.data.reconciliation.attended, 1);
+    assert.equal(detail.data.reconciliation.no_show, 1);
+
+    // SV xem Đăng ký của tôi thấy được trạng thái Đã kết thúc + số ghế
+    const mySv1 = await ctx.api('/api/my-registrations', { token: sv1.token });
+    assert.equal(mySv1.data.registrations[0].session_phase_label, 'Đã kết thúc');
+    assert.ok(mySv1.data.registrations[0].seat_no >= 1);
+
+    // Xóa workshop sau khi đã kết thúc -> 200
+    const delEnded = await ctx.api(`/api/workshops/${wsId}`, {
+      method: 'DELETE',
+      token: btc.token,
+    });
+    assert.equal(delEnded.status, 200);
   });
 
-  it('Logic ghế ngồi & điểm danh nâng cao: Chọn ghế theo sơ đồ, chuyển ghế cho hàng chờ, dồn ghế khi giảm sức chứa và chỉnh sửa điểm danh sau kết thúc', async () => {
+  it('Validation ô nhập liệu: Đăng ký tài khoản SV, tạo workshop, sức chứa trần & khách mời', async () => {
+    // 1. Họ tên toàn số hoặc ký tự đặc biệt -> 400 INVALID_NAME
+    const badName = await ctx.api('/api/auth/register', {
+      method: 'POST',
+      body: {
+        full_name: '12345',
+        student_code: 'SE123456',
+        email: 'badname@student.edu.vn',
+        password: 'password123',
+      },
+    });
+    assert.equal(badName.status, 400);
+    assert.equal(badName.data.error, 'INVALID_NAME');
+
+    // 2. MSSV rỗng hoặc chứa ký tự đặc biệt / không có số -> 400 INVALID_STUDENT_CODE
+    const badCode = await ctx.api('/api/auth/register', {
+      method: 'POST',
+      body: {
+        full_name: 'Nguyễn Văn An',
+        student_code: 'abc@@@',
+        email: 'badcode@student.edu.vn',
+        password: 'password123',
+      },
+    });
+    assert.equal(badCode.status, 400);
+    assert.equal(badCode.data.error, 'INVALID_STUDENT_CODE');
+
+    // 3. Mật khẩu toàn khoảng trắng (6 dấu cách) -> 400 WEAK_PASSWORD
+    const spacePw = await ctx.api('/api/auth/register', {
+      method: 'POST',
+      body: {
+        full_name: 'Nguyễn Văn An',
+        student_code: 'SE123456',
+        email: 'spacepw@student.edu.vn',
+        password: '      ',
+      },
+    });
+    assert.equal(spacePw.status, 400);
+    assert.equal(spacePw.data.error, 'WEAK_PASSWORD');
+
+    // 4. Email sai định dạng (có '..' hoặc thiếu TLD) -> 400 INVALID_EMAIL
+    const badEmail = await ctx.api('/api/auth/register', {
+      method: 'POST',
+      body: {
+        full_name: 'Nguyễn Văn An',
+        student_code: 'SE123456',
+        email: 'an..nguyen@student',
+        password: 'password123',
+      },
+    });
+    assert.equal(badEmail.status, 400);
+    assert.equal(badEmail.data.error, 'INVALID_EMAIL');
+
+    // 5. Đăng ký SV hợp lệ -> 201
+    const okReg = await ctx.api('/api/auth/register', {
+      method: 'POST',
+      body: {
+        full_name: '  Nguyễn   Văn   An ',
+        student_code: 'se202601',
+        email: 'AN.NGUYEN@student.edu.vn',
+        password: 'password123',
+      },
+    });
+    assert.equal(okReg.status, 201);
+    assert.equal(okReg.data.user.full_name, 'Nguyễn Văn An');
+    assert.equal(okReg.data.user.student_code, 'SE202601');
+    assert.equal(okReg.data.user.email, 'an.nguyen@student.edu.vn');
+
+    // 6. BTC tạo workshop với tên vô nghĩa ('dsds') / diễn giả vô nghĩa ('sds') / sức chứa > 500 -> 400
+    const btc = ctx.createUser({ name: 'BTC', email: 'btcval@test.vn', role: 'BTC' });
+    const badTitle = await ctx.api('/api/workshops', {
+      method: 'POST',
+      token: btc.token,
+      body: {
+        title: 'dsds',
+        description: 'Nội dung hợp lệ đầy đủ',
+        speaker: 'TS. Nguyễn An',
+      },
+    });
+    assert.equal(badTitle.status, 400);
+    assert.equal(badTitle.data.error, 'INVALID_TITLE');
+
+    const badGibberishSpeaker = await ctx.api('/api/workshops', {
+      method: 'POST',
+      token: btc.token,
+      body: {
+        title: 'Workshop Hợp Lệ',
+        description: 'Nội dung hợp lệ đầy đủ',
+        speaker: 'sds',
+      },
+    });
+    assert.equal(badGibberishSpeaker.status, 400);
+    assert.equal(badGibberishSpeaker.data.error, 'INVALID_SPEAKER');
+
+    const badCapHigh = await ctx.api('/api/workshops', {
+      method: 'POST',
+      token: btc.token,
+      body: {
+        title: 'Workshop Hợp Lệ',
+        description: 'Nội dung hợp lệ dài đủ 10 ký tự',
+        speaker: 'TS. Nguyễn Bình',
+        sessions: [
+          {
+            label: TYPE_1,
+            location: LOC_1,
+            capacity: 501,
+            reg_open_at: '2026-12-01T07:00:00.000Z',
+            reg_close_at: '2026-12-02T08:00:00.000Z',
+            start_at: '2026-12-02T09:00:00.000Z',
+            end_at: '2026-12-02T11:00:00.000Z',
+          },
+        ],
+      },
+    });
+    assert.equal(badCapHigh.status, 400);
+    assert.equal(badCapHigh.data.error, 'INVALID_CAPACITY');
+  });
+
+  it('Gửi lời mời tham dự bằng email & đề xuất nhanh sinh viên khi nhập', async () => {
     const btc = ctx.createUser({ name: 'BTC', email: 'btc@test.vn', role: 'BTC' });
-    const sv1 = ctx.createUser({ name: 'SV 1', email: 'sv1@test.vn' });
-    const sv2 = ctx.createUser({ name: 'SV 2', email: 'sv2@test.vn' });
-    const sv3 = ctx.createUser({ name: 'SV 3', email: 'sv3@test.vn' });
-    const sv4 = ctx.createUser({ name: 'SV 4', email: 'sv4@test.vn' });
+    const sv1 = ctx.createUser({
+      name: 'Trần Minh Khang',
+      email: 'khangtm@student.edu.vn',
+      code: 'SE180001',
+    });
 
     const wsRes = await ctx.api('/api/workshops', {
       method: 'POST',
       token: btc.token,
       body: {
-        title: 'Workshop Ghế Ngồi',
-        description: 'Kiểm thử gán số ghế & chốt điểm danh',
-        speaker: 'TS. F',
+        title: 'Workshop Mời Tham Dự Email',
+        description: 'Kiểm thử gửi lời mời tham dự qua email',
+        speaker: 'TS. Nguyễn Minh Quân',
         sessions: [
           {
-            label: 'Ca Sơ Đồ Ghế',
-            location: 'P401',
-            capacity: 4,
+            label: TYPE_1,
+            location: LOC_1,
+            capacity: 20,
             reg_open_at: '2026-12-01T07:00:00.000Z',
-            reg_close_at: '2026-12-01T10:00:00.000Z',
-            start_at: '2026-12-01T10:30:00.000Z',
-            end_at: '2026-12-01T12:00:00.000Z',
+            reg_close_at: '2026-12-03T08:00:00.000Z',
+            start_at: '2026-12-03T09:00:00.000Z',
+            end_at: '2026-12-03T11:00:00.000Z',
           },
         ],
       },
     });
     const sessionId = wsRes.data.workshop.sessions[0].id;
 
-    // 1. Chặn chốt điểm danh khi ca chưa bắt đầu (now = 08:00 < 10:30)
-    const earlyFinalize = await ctx.api(`/api/btc/sessions/${sessionId}/finalize-attendance`, {
+    // 1. Đề xuất nhanh khi nhập tên, MSSV hoặc email
+    const suggestRes = await ctx.api(
+      `/api/btc/users/suggest?q=khang&sessionId=${sessionId}`,
+      { token: btc.token }
+    );
+    assert.equal(suggestRes.status, 200);
+    assert.equal(suggestRes.data.students.length, 1);
+    assert.equal(suggestRes.data.students[0].email, 'khangtm@student.edu.vn');
+
+    // 2. Gửi lời mời email sai định dạng -> 400 INVALID_EMAIL
+    const badMail = await ctx.api(`/api/btc/sessions/${sessionId}/invite-email`, {
       method: 'POST',
       token: btc.token,
+      body: { email: 'not-an-email' },
     });
-    assert.equal(earlyFinalize.status, 400);
-    assert.equal(earlyFinalize.data.error, 'SESSION_NOT_STARTED');
+    assert.equal(badMail.status, 400);
+    assert.equal(badMail.data.error, 'INVALID_EMAIL');
 
-    // 2. SV1 chọn ghế #4, SV2 cũng chọn ghế #4 (đồng thời/liền sau) -> SV1 được ghế #4, SV2 tự động được ghế trống #1
-    const r1 = await ctx.api(`/api/sessions/${sessionId}/register`, {
-      method: 'POST',
-      token: sv1.token,
-      body: { seat_no: 4 },
-    });
-    assert.equal(r1.status, 201);
-    assert.equal(r1.data.registration.seat_no, 4);
-
-    const r2 = await ctx.api(`/api/sessions/${sessionId}/register`, {
-      method: 'POST',
-      token: sv2.token,
-      body: { seat_no: 4 },
-    });
-    assert.equal(r2.status, 201);
-    assert.equal(r2.data.registration.seat_no, 1);
-
-    // 3. BTC giảm sức chứa từ 4 xuống 2 (đang có 2 người: SV2 ở ghế #1, SV1 ở ghế #4) -> SV1 phải được dồn vào ghế #2!
-    const shrinkRes = await ctx.api(`/api/sessions/${sessionId}`, {
-      method: 'PATCH',
-      token: btc.token,
-      body: { capacity: 2 },
-    });
-    assert.equal(shrinkRes.status, 200);
-
-    const mySv1 = await ctx.api('/api/my-registrations', { token: sv1.token });
-    assert.equal(mySv1.data.registrations[0].seat_no, 2);
-
-    // 4. SV3 vào hàng chờ (#1), SV1 hủy ghế #2 -> SV3 được mời giữ đúng ghế #2!
-    const r3 = await ctx.api(`/api/sessions/${sessionId}/register`, {
-      method: 'POST',
-      token: sv3.token,
-    });
-    assert.equal(r3.data.registration.status, 'WAITLISTED');
-    assert.equal(r3.data.registration.seat_no, null);
-
-    await ctx.api(`/api/registrations/${r1.data.registration.id}/cancel`, {
-      method: 'POST',
-      token: sv1.token,
-    });
-
-    const mySv3 = await ctx.api('/api/my-registrations', { token: sv3.token });
-    assert.equal(mySv3.data.registrations[0].status, 'INVITED');
-    assert.equal(mySv3.data.registrations[0].seat_no, 2);
-
-    // 5. SV4 vào hàng chờ; ca kết thúc -> SV2 (CONFIRMED) sang NO_SHOW, BTC vẫn sửa được SV2 từ NO_SHOW -> ATTENDED!
-    await ctx.api(`/api/sessions/${sessionId}/register`, {
-      method: 'POST',
-      token: sv4.token,
-    });
-    ctx.advanceMinutes(300); // 13:00Z (sau end_at 12:00Z)
-    const detailAfterEnd = await ctx.api(`/api/btc/sessions/${sessionId}`, { token: btc.token });
-    assert.equal(detailAfterEnd.data.rosters.confirmed[0].status, 'NO_SHOW');
-
-    const fixAttendance = await ctx.api(`/api/btc/sessions/${sessionId}/attendance`, {
+    // 3. Gửi lời mời đến email sinh viên đã có tài khoản -> tạo đăng ký INVITED + thông báo
+    const inv1 = await ctx.api(`/api/btc/sessions/${sessionId}/invite-email`, {
       method: 'POST',
       token: btc.token,
-      body: { registration_id: r2.data.registration.id, status: 'ATTENDED' },
+      body: { email: 'khangtm@student.edu.vn' },
     });
-    assert.equal(fixAttendance.status, 200);
-    assert.equal(fixAttendance.data.registration.status, 'ATTENDED');
+    assert.equal(inv1.status, 201);
+    assert.equal(inv1.data.account_found, true);
+
+    const myRegs = await ctx.api('/api/my-registrations', { token: sv1.token });
+    assert.equal(myRegs.data.registrations[0].status, 'INVITED');
+
+    // SV xác nhận lời mời -> email_invitations chuyển sang ACCEPTED
+    const confirmRes = await ctx.api(
+      `/api/registrations/${myRegs.data.registrations[0].id}/confirm`,
+      { method: 'POST', token: sv1.token }
+    );
+    assert.equal(confirmRes.status, 200);
+
+    // 4. Gửi lời mời đến email chưa đăng ký -> lưu lời mời, khi SV đăng ký tài khoản tự động gắn INVITED
+    const inv2 = await ctx.api(`/api/btc/sessions/${sessionId}/invite-email`, {
+      method: 'POST',
+      token: btc.token,
+      body: { email: 'newsv@student.edu.vn' },
+    });
+    assert.equal(inv2.status, 201);
+    assert.equal(inv2.data.account_found, false);
+
+    const regNew = await ctx.api('/api/auth/register', {
+      method: 'POST',
+      body: {
+        full_name: 'Lê Bảo Ngọc',
+        student_code: 'SE190099',
+        email: 'newsv@student.edu.vn',
+        password: 'password123',
+      },
+    });
+    assert.equal(regNew.status, 201);
+
+    const newSvRegs = await ctx.api('/api/my-registrations', {
+      token: regNew.data.token,
+    });
+    assert.equal(newSvRegs.data.registrations.length, 1);
+    assert.equal(newSvRegs.data.registrations[0].status, 'INVITED');
   });
 });

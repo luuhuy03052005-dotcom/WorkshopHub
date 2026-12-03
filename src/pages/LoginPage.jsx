@@ -2,6 +2,14 @@ import React, { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Eye, EyeOff, GraduationCap } from 'lucide-react';
 import { useAuth } from '../context/AuthContext.jsx';
+import {
+  validateEmailField,
+  validateLoginForm,
+  validatePasswordField,
+  validatePersonNameField,
+  validateRegisterForm,
+  validateStudentCodeField,
+} from '../lib/validation.js';
 
 export function LoginPage() {
   const { user, login, registerStudent, showToast } = useAuth();
@@ -15,6 +23,8 @@ export function LoginPage() {
   const [studentCode, setStudentCode] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
+  const [fieldErrors, setFieldErrors] = useState({});
+  const [touched, setTouched] = useState({});
 
   useEffect(() => {
     if (user) {
@@ -24,20 +34,76 @@ export function LoginPage() {
     }
   }, [user, navigate]);
 
+  const switchMode = (nextMode) => {
+    setMode(nextMode);
+    setError('');
+    setFieldErrors({});
+    setTouched({});
+  };
+
+  const validateSingleField = (field, value, currentMode = mode) => {
+    if (field === 'fullName') return validatePersonNameField(value, 'Họ và tên');
+    if (field === 'studentCode') return validateStudentCodeField(value);
+    if (field === 'email') return validateEmailField(value);
+    if (field === 'password') {
+      return validatePasswordField(value, { isRegister: currentMode === 'register' });
+    }
+    return '';
+  };
+
+  const handleFieldChange = (field, value) => {
+    if (field === 'fullName') setFullName(value);
+    else if (field === 'studentCode') setStudentCode(value);
+    else if (field === 'email') setEmail(value);
+    else if (field === 'password') setPassword(value);
+
+    if (touched[field]) {
+      setFieldErrors((prev) => ({
+        ...prev,
+        [field]: validateSingleField(field, value),
+      }));
+    }
+  };
+
+  const handleFieldBlur = (field, value) => {
+    setTouched((prev) => ({ ...prev, [field]: true }));
+    setFieldErrors((prev) => ({
+      ...prev,
+      [field]: validateSingleField(field, value),
+    }));
+  };
+
   const handleSubmit = async (e) => {
     e.preventDefault();
     setError('');
+
+    const check =
+      mode === 'login'
+        ? validateLoginForm({ email, password })
+        : validateRegisterForm({ fullName, studentCode, email, password });
+
+    if (!check.valid) {
+      setFieldErrors(check.errors);
+      setTouched({
+        fullName: true,
+        studentCode: true,
+        email: true,
+        password: true,
+      });
+      return;
+    }
+
     setSubmitting(true);
     try {
       let loggedUser;
       if (mode === 'login') {
-        loggedUser = await login(email, password);
+        loggedUser = await login(email.trim(), password);
       } else {
         loggedUser = await registerStudent({
-          full_name: fullName,
-          email,
+          full_name: fullName.trim().replace(/\s+/g, ' '),
+          email: email.trim().toLowerCase(),
           password,
-          student_code: studentCode,
+          student_code: studentCode.trim().toUpperCase(),
         });
         showToast('Đăng ký tài khoản thành công.');
       }
@@ -50,6 +116,13 @@ export function LoginPage() {
       setSubmitting(false);
     }
   };
+
+  const inputClass = (field, extra = 'px-3.5 py-2.5') =>
+    `w-full rounded-xl border bg-white text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 ${extra} ${
+      fieldErrors[field]
+        ? 'border-rose-400 focus:border-rose-500 focus:ring-rose-500/15'
+        : 'border-slate-200 focus:border-indigo-600 focus:ring-indigo-600/15'
+    }`;
 
   return (
     <div className="relative flex min-h-screen w-full items-center overflow-hidden bg-slate-950 text-white">
@@ -95,10 +168,7 @@ export function LoginPage() {
             <div className="mb-6 flex rounded-xl bg-slate-100 p-1">
               <button
                 type="button"
-                onClick={() => {
-                  setMode('login');
-                  setError('');
-                }}
+                onClick={() => switchMode('login')}
                 className={`flex-1 rounded-lg py-2 text-sm font-medium transition ${
                   mode === 'login'
                     ? 'bg-white text-slate-900 shadow-xs'
@@ -109,10 +179,7 @@ export function LoginPage() {
               </button>
               <button
                 type="button"
-                onClick={() => {
-                  setMode('register');
-                  setError('');
-                }}
+                onClick={() => switchMode('register')}
                 className={`flex-1 rounded-lg py-2 text-sm font-medium transition ${
                   mode === 'register'
                     ? 'bg-white text-slate-900 shadow-xs'
@@ -124,12 +191,15 @@ export function LoginPage() {
             </div>
 
             {error && (
-              <div className="mb-4 rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs font-medium text-rose-700">
+              <div
+                role="alert"
+                className="mb-4 rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs font-medium text-rose-700"
+              >
                 {error}
               </div>
             )}
 
-            <form onSubmit={handleSubmit} className="space-y-4">
+            <form onSubmit={handleSubmit} noValidate className="space-y-4">
               {mode === 'register' && (
                 <>
                   <div>
@@ -138,12 +208,19 @@ export function LoginPage() {
                     </label>
                     <input
                       type="text"
-                      required
+                      maxLength={100}
                       value={fullName}
-                      onChange={(e) => setFullName(e.target.value)}
+                      onChange={(e) => handleFieldChange('fullName', e.target.value)}
+                      onBlur={(e) => handleFieldBlur('fullName', e.target.value)}
                       placeholder="Nguyễn Văn An"
-                      className="w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-indigo-600 focus:outline-none focus:ring-2 focus:ring-indigo-600/15"
+                      aria-invalid={Boolean(fieldErrors.fullName)}
+                      className={inputClass('fullName')}
                     />
+                    {fieldErrors.fullName && (
+                      <p className="mt-1 text-xs font-medium text-rose-600">
+                        {fieldErrors.fullName}
+                      </p>
+                    )}
                   </div>
                   <div>
                     <label className="mb-1.5 block text-xs font-medium text-slate-700">
@@ -151,11 +228,19 @@ export function LoginPage() {
                     </label>
                     <input
                       type="text"
+                      maxLength={20}
                       value={studentCode}
-                      onChange={(e) => setStudentCode(e.target.value)}
+                      onChange={(e) => handleFieldChange('studentCode', e.target.value)}
+                      onBlur={(e) => handleFieldBlur('studentCode', e.target.value)}
                       placeholder="SE000000"
-                      className="w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-indigo-600 focus:outline-none focus:ring-2 focus:ring-indigo-600/15"
+                      aria-invalid={Boolean(fieldErrors.studentCode)}
+                      className={inputClass('studentCode')}
                     />
+                    {fieldErrors.studentCode && (
+                      <p className="mt-1 text-xs font-medium text-rose-600">
+                        {fieldErrors.studentCode}
+                      </p>
+                    )}
                   </div>
                 </>
               )}
@@ -166,12 +251,19 @@ export function LoginPage() {
                 </label>
                 <input
                   type="email"
-                  required
+                  maxLength={254}
                   value={email}
-                  onChange={(e) => setEmail(e.target.value)}
+                  onChange={(e) => handleFieldChange('email', e.target.value)}
+                  onBlur={(e) => handleFieldBlur('email', e.target.value)}
                   placeholder="ten@student.edu.vn"
-                  className="w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-indigo-600 focus:outline-none focus:ring-2 focus:ring-indigo-600/15"
+                  aria-invalid={Boolean(fieldErrors.email)}
+                  className={inputClass('email')}
                 />
+                {fieldErrors.email && (
+                  <p className="mt-1 text-xs font-medium text-rose-600">
+                    {fieldErrors.email}
+                  </p>
+                )}
               </div>
 
               <div>
@@ -181,11 +273,13 @@ export function LoginPage() {
                 <div className="relative">
                   <input
                     type={showPassword ? 'text' : 'password'}
-                    required
+                    maxLength={128}
                     value={password}
-                    onChange={(e) => setPassword(e.target.value)}
+                    onChange={(e) => handleFieldChange('password', e.target.value)}
+                    onBlur={(e) => handleFieldBlur('password', e.target.value)}
                     placeholder="••••••••"
-                    className="w-full rounded-xl border border-slate-200 bg-white py-2.5 pl-3.5 pr-10 text-sm text-slate-900 placeholder:text-slate-400 focus:border-indigo-600 focus:outline-none focus:ring-2 focus:ring-indigo-600/15"
+                    aria-invalid={Boolean(fieldErrors.password)}
+                    className={inputClass('password', 'py-2.5 pl-3.5 pr-10')}
                   />
                   <button
                     type="button"
@@ -200,6 +294,11 @@ export function LoginPage() {
                     )}
                   </button>
                 </div>
+                {fieldErrors.password && (
+                  <p className="mt-1 text-xs font-medium text-rose-600">
+                    {fieldErrors.password}
+                  </p>
+                )}
               </div>
 
               <button
