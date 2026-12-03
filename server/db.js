@@ -123,7 +123,8 @@ export function initSchema(db) {
       email TEXT NOT NULL COLLATE NOCASE,
       user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
       registration_id INTEGER REFERENCES registrations(id) ON DELETE SET NULL,
-      status TEXT NOT NULL DEFAULT 'SENT' CHECK (status IN ('SENT', 'ACCEPTED', 'EXPIRED')),
+      preferred_seat_no INTEGER,
+      status TEXT NOT NULL DEFAULT 'SENT' CHECK (status IN ('SENT', 'ACCEPTED', 'EXPIRED', 'CANCELLED')),
       invited_by INTEGER NOT NULL REFERENCES users(id),
       created_at TEXT NOT NULL
     );
@@ -206,7 +207,9 @@ export function initSchema(db) {
           'WAITLIST_INVITED',
           'INVITE_EXPIRED',
           'SCHEDULE_CHANGED',
-          'REGISTRATION_CONFIRMED'
+          'REGISTRATION_CONFIRMED',
+          'INVITE_CONFIRMED',
+          'INVITE_DECLINED'
         )
       ),
       title TEXT NOT NULL,
@@ -236,6 +239,72 @@ export function initSchema(db) {
   const regCols = db.prepare(`PRAGMA table_info(registrations)`).all();
   if (!regCols.some((c) => c.name === 'seat_no')) {
     db.exec(`ALTER TABLE registrations ADD COLUMN seat_no INTEGER;`);
+  }
+
+  const emailInvCols = db.prepare(`PRAGMA table_info(email_invitations)`).all();
+  if (!emailInvCols.some((c) => c.name === 'preferred_seat_no')) {
+    db.exec(`ALTER TABLE email_invitations ADD COLUMN preferred_seat_no INTEGER;`);
+  }
+
+  const emailInvSql = db
+    .prepare(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'email_invitations'`)
+    .get()?.sql;
+  if (emailInvSql && !emailInvSql.includes('CANCELLED')) {
+    db.exec(`
+      PRAGMA foreign_keys = OFF;
+      CREATE TABLE email_invitations_new (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+        email TEXT NOT NULL COLLATE NOCASE,
+        user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+        registration_id INTEGER REFERENCES registrations(id) ON DELETE SET NULL,
+        preferred_seat_no INTEGER,
+        status TEXT NOT NULL DEFAULT 'SENT' CHECK (status IN ('SENT', 'ACCEPTED', 'EXPIRED', 'CANCELLED')),
+        invited_by INTEGER NOT NULL REFERENCES users(id),
+        created_at TEXT NOT NULL
+      );
+      INSERT INTO email_invitations_new (id, session_id, email, user_id, registration_id, preferred_seat_no, status, invited_by, created_at)
+      SELECT id, session_id, email, user_id, registration_id, preferred_seat_no, status, invited_by, created_at FROM email_invitations;
+      DROP TABLE email_invitations;
+      ALTER TABLE email_invitations_new RENAME TO email_invitations;
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_email_invite_session_email ON email_invitations(session_id, email);
+      PRAGMA foreign_keys = ON;
+    `);
+  }
+
+  const notifSql = db
+    .prepare(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'notifications'`)
+    .get()?.sql;
+  if (notifSql && !notifSql.includes('INVITE_DECLINED')) {
+    db.exec(`
+      PRAGMA foreign_keys = OFF;
+      CREATE TABLE notifications_new (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        session_id INTEGER REFERENCES sessions(id) ON DELETE CASCADE,
+        registration_id INTEGER REFERENCES registrations(id) ON DELETE SET NULL,
+        type TEXT NOT NULL CHECK (
+          type IN (
+            'WAITLIST_INVITED',
+            'INVITE_EXPIRED',
+            'SCHEDULE_CHANGED',
+            'REGISTRATION_CONFIRMED',
+            'INVITE_CONFIRMED',
+            'INVITE_DECLINED'
+          )
+        ),
+        title TEXT NOT NULL,
+        message TEXT NOT NULL,
+        is_read INTEGER NOT NULL DEFAULT 0 CHECK (is_read IN (0, 1)),
+        created_at TEXT NOT NULL
+      );
+      INSERT INTO notifications_new (id, user_id, session_id, registration_id, type, title, message, is_read, created_at)
+      SELECT id, user_id, session_id, registration_id, type, title, message, is_read, created_at FROM notifications;
+      DROP TABLE notifications;
+      ALTER TABLE notifications_new RENAME TO notifications;
+      CREATE INDEX IF NOT EXISTS idx_notifications_user_created ON notifications(user_id, is_read, created_at DESC);
+      PRAGMA foreign_keys = ON;
+    `);
   }
 
   // Backfill seat_no before creating/enforcing unique seat index if legacy rows lacked seat_no

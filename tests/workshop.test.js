@@ -1038,4 +1038,137 @@ describe('Hệ thống điều phối đăng ký Workshop (PRD & Design Spec)', 
     assert.equal(newSvRegs.data.registrations.length, 1);
     assert.equal(newSvRegs.data.registrations[0].status, 'INVITED');
   });
+
+  it('BTC chọn ghế mời cụ thể, thu hồi / gửi lại lời mời & nhận thông báo xác nhận/từ chối', async () => {
+    const btc = ctx.createUser({ name: 'BTC Seat', email: 'btcseat@test.vn', role: 'BTC' });
+    const sv1 = ctx.createUser({
+      name: 'Phạm Hoàng Nam',
+      email: 'namph@student.edu.vn',
+      code: 'SE180011',
+    });
+    const sv2 = ctx.createUser({
+      name: 'Đỗ Thúy Hằng',
+      email: 'hangdt@student.edu.vn',
+      code: 'SE180012',
+    });
+
+    const wsRes = await ctx.api('/api/workshops', {
+      method: 'POST',
+      token: btc.token,
+      body: {
+        title: 'Workshop Chọn Ghế & Thông Báo Mời',
+        description: 'Kiểm thử chọn ghế mời cụ thể, gửi lại lời mời và thông báo BTC',
+        speaker: 'TS. Vũ Minh Tuấn',
+        sessions: [
+          {
+            label: TYPE_1,
+            location: LOC_1,
+            capacity: 20,
+            reg_open_at: '2026-12-01T07:00:00.000Z',
+            reg_close_at: '2026-12-03T08:00:00.000Z',
+            start_at: '2026-12-03T09:00:00.000Z',
+            end_at: '2026-12-03T11:00:00.000Z',
+          },
+        ],
+      },
+    });
+    const sessionId = wsRes.data.workshop.sessions[0].id;
+
+    // 1. BTC mời sv1 vào đúng ghế số 7
+    const invSv1 = await ctx.api(`/api/btc/sessions/${sessionId}/invite-email`, {
+      method: 'POST',
+      token: btc.token,
+      body: { email: 'namph@student.edu.vn', seat_no: 7 },
+    });
+    assert.equal(invSv1.status, 201);
+    assert.equal(invSv1.data.seat_no, 7);
+    assert.equal(invSv1.data.invitation.registration_seat_no, 7);
+
+    // Ghế số 7 đang giữ mời -> mời người khác vào ghế 7 phải báo 409 SEAT_TAKEN
+    const conflictSeat = await ctx.api(`/api/btc/sessions/${sessionId}/invite-email`, {
+      method: 'POST',
+      token: btc.token,
+      body: { email: 'hangdt@student.edu.vn', seat_no: 7 },
+    });
+    assert.equal(conflictSeat.status, 409);
+    assert.equal(conflictSeat.data.error, 'SEAT_TAKEN');
+
+    // 2. sv1 hủy/từ chối lời mời -> BTC nhận thông báo INVITE_DECLINED, email_invitations chuyển CANCELLED
+    const sv1Regs = await ctx.api('/api/my-registrations', { token: sv1.token });
+    const regId1 = sv1Regs.data.registrations[0].id;
+    const declineRes = await ctx.api(`/api/registrations/${regId1}/decline`, {
+      method: 'POST',
+      token: sv1.token,
+    });
+    assert.equal(declineRes.status, 200);
+
+    const btcNotifsAfterDecline = await ctx.api('/api/notifications', { token: btc.token });
+    assert.ok(
+      btcNotifsAfterDecline.data.notifications.some((n) => n.type === 'INVITE_DECLINED')
+    );
+
+    // 3. Cho phép mời người khác vào đúng ghế 7 hoặc gửi lại cho chính sv1
+    const reinviteSv1 = await ctx.api(`/api/btc/sessions/${sessionId}/invite-email`, {
+      method: 'POST',
+      token: btc.token,
+      body: { email: 'namph@student.edu.vn', seat_no: 8 },
+    });
+    assert.equal(reinviteSv1.status, 201);
+    assert.equal(reinviteSv1.data.seat_no, 8);
+
+    // BTC thu hồi lời mời ghế 8 của sv1 -> gửi ghế 8 cho sv2
+    const revokeRes = await ctx.api(
+      `/api/btc/sessions/${sessionId}/invite-email/${reinviteSv1.data.invitation.id}`,
+      { method: 'DELETE', token: btc.token }
+    );
+    assert.equal(revokeRes.status, 200);
+    assert.equal(revokeRes.data.invitation.status, 'CANCELLED');
+
+    const invSv2 = await ctx.api(`/api/btc/sessions/${sessionId}/invite-email`, {
+      method: 'POST',
+      token: btc.token,
+      body: { email: 'hangdt@student.edu.vn', seat_no: 8 },
+    });
+    assert.equal(invSv2.status, 201);
+    assert.equal(invSv2.data.seat_no, 8);
+
+    // 4. sv2 xác nhận lời mời -> BTC nhận thông báo INVITE_CONFIRMED
+    const sv2Regs = await ctx.api('/api/my-registrations', { token: sv2.token });
+    const confirmSv2 = await ctx.api(
+      `/api/registrations/${sv2Regs.data.registrations[0].id}/confirm`,
+      { method: 'POST', token: sv2.token }
+    );
+    assert.equal(confirmSv2.status, 200);
+    assert.equal(confirmSv2.data.registration.seat_no, 8);
+
+    const btcNotifsAfterConfirm = await ctx.api('/api/notifications', { token: btc.token });
+    assert.ok(
+      btcNotifsAfterConfirm.data.notifications.some((n) => n.type === 'INVITE_CONFIRMED')
+    );
+
+    // 5. Mời email chưa có tài khoản với seat_no=10 -> khi SV đăng ký tài khoản tự giữ đúng ghế 10
+    const invUnreg = await ctx.api(`/api/btc/sessions/${sessionId}/invite-email`, {
+      method: 'POST',
+      token: btc.token,
+      body: { email: 'future.sv@student.edu.vn', seat_no: 10 },
+    });
+    assert.equal(invUnreg.status, 201);
+    assert.equal(invUnreg.data.invitation.preferred_seat_no, 10);
+
+    const regFuture = await ctx.api('/api/auth/register', {
+      method: 'POST',
+      body: {
+        full_name: 'Trần Gia Bảo',
+        student_code: 'SE200123',
+        email: 'future.sv@student.edu.vn',
+        password: 'password123',
+      },
+    });
+    assert.equal(regFuture.status, 201);
+
+    const futureRegs = await ctx.api('/api/my-registrations', {
+      token: regFuture.data.token,
+    });
+    assert.equal(futureRegs.data.registrations[0].seat_no, 10);
+  });
 });

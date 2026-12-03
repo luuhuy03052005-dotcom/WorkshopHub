@@ -34,6 +34,28 @@ function formatViDateTime(isoStr) {
   }
 }
 
+function formatSeatCode(seatNo, gridCols) {
+  if (!seatNo || seatNo < 1) return null;
+  const cols = gridCols || 10;
+  const rowIdx = Math.floor((seatNo - 1) / cols);
+  const colIdx = ((seatNo - 1) % cols) + 1;
+  return `${String.fromCharCode(65 + rowIdx)}${colIdx}`;
+}
+
+function notifyOrganizersInTx(db, { sessionId, registrationId = null, type, title, message, nowIso }) {
+  const btcUsers = db.prepare(`SELECT id FROM users WHERE role = 'BTC'`).all();
+  if (!btcUsers.length) return;
+  const stmt = db.prepare(
+    `INSERT INTO notifications (
+      user_id, session_id, registration_id, type, title, message, is_read, created_at
+    )
+    VALUES (?, ?, ?, ?, ?, ?, 0, ?)`
+  );
+  for (const btc of btcUsers) {
+    stmt.run(btc.id, sessionId, registrationId, type, title, message, nowIso);
+  }
+}
+
 function parseValidTimestamp(value, label) {
   if (!value || typeof value !== 'string') {
     throw new AppError(400, 'INVALID_DATE', `Trường "${label}" không hợp lệ.`);
@@ -1678,6 +1700,7 @@ export async function cancelRegistration(db, { registrationId, userId, now = new
     }
 
     const oldStatus = reg.status;
+    const oldSeatNo = reg.seat_no;
 
     db.prepare(
       `UPDATE registrations
@@ -1718,11 +1741,36 @@ export async function cancelRegistration(db, { registrationId, userId, now = new
       promoted = promoteWaitlistInTx(db, lookup.session_id, now);
     }
 
-    db.prepare(
-      `UPDATE email_invitations
-       SET status = 'ACCEPTED'
-       WHERE registration_id = ?`
-    ).run(registrationId);
+    const emailInviteUpdate = db
+      .prepare(
+        `UPDATE email_invitations
+         SET status = 'CANCELLED'
+         WHERE registration_id = ?`
+      )
+      .run(registrationId);
+
+    if (oldStatus === 'INVITED') {
+      const svUser = db.prepare('SELECT full_name, email FROM users WHERE id = ?').get(userId);
+      const sessInfo = db
+        .prepare(
+          `SELECT s.label, s.capacity, s.seat_cols, w.title as workshop_title
+           FROM sessions s
+           JOIN workshops w ON w.id = s.workshop_id
+           WHERE s.id = ?`
+        )
+        .get(lookup.session_id);
+      const cols = sessInfo?.seat_cols || getDefaultGridCols(sessInfo?.capacity || session.capacity);
+      const seatLabel = oldSeatNo ? formatSeatCode(oldSeatNo, cols) : null;
+      const prefix = emailInviteUpdate.changes > 0 ? 'hủy lời mời qua email' : 'hủy lời mời giữ chỗ';
+      notifyOrganizersInTx(db, {
+        sessionId: lookup.session_id,
+        registrationId,
+        type: 'INVITE_DECLINED',
+        title: 'Sinh viên từ chối / hủy lời mời',
+        message: `${svUser?.full_name || 'Sinh viên'} (${svUser?.email || ''}) đã ${prefix} cho "${sessInfo?.label || session.label}"${seatLabel ? ` (ghế ${seatLabel})` : ''}.`,
+        nowIso,
+      });
+    }
 
     const updated = db
       .prepare('SELECT * FROM registrations WHERE id = ?')
@@ -1879,6 +1927,18 @@ export async function confirmInvite(
        WHERE registration_id = ?`
     ).run(registrationId);
 
+    const svUser = db.prepare('SELECT full_name, email FROM users WHERE id = ?').get(userId);
+    const cols = session.seat_cols || getDefaultGridCols(session.capacity);
+    const seatLabel = chosenSeatNo ? formatSeatCode(chosenSeatNo, cols) : null;
+    notifyOrganizersInTx(db, {
+      sessionId: lookup.session_id,
+      registrationId,
+      type: 'INVITE_CONFIRMED',
+      title: 'Sinh viên đã xác nhận lời mời',
+      message: `${svUser?.full_name || 'Sinh viên'} (${svUser?.email || ''}) đã xác nhận tham dự "${session.label}" (${session.workshop_title})${seatLabel ? ` tại ghế ${seatLabel}` : ''}.`,
+      nowIso,
+    });
+
     const updated = db
       .prepare('SELECT * FROM registrations WHERE id = ?')
       .get(registrationId);
@@ -1934,6 +1994,8 @@ export async function declineInvite(db, { registrationId, userId, now = new Date
       return { expired: true };
     }
 
+    const declinedSeatNo = reg.seat_no;
+
     db.prepare(
       `UPDATE registrations
        SET status = 'CANCELLED',
@@ -1954,9 +2016,29 @@ export async function declineInvite(db, { registrationId, userId, now = new Date
     const promoted = promoteWaitlistInTx(db, lookup.session_id, now);
     db.prepare(
       `UPDATE email_invitations
-       SET status = 'ACCEPTED'
+       SET status = 'CANCELLED'
        WHERE registration_id = ?`
     ).run(registrationId);
+
+    const svUser = db.prepare('SELECT full_name, email FROM users WHERE id = ?').get(userId);
+    const sessInfo = db
+      .prepare(
+        `SELECT s.label, s.capacity, s.seat_cols, w.title as workshop_title
+         FROM sessions s
+         JOIN workshops w ON w.id = s.workshop_id
+         WHERE s.id = ?`
+      )
+      .get(lookup.session_id);
+    const cols = sessInfo?.seat_cols || getDefaultGridCols(sessInfo?.capacity || 20);
+    const seatLabel = declinedSeatNo ? formatSeatCode(declinedSeatNo, cols) : null;
+    notifyOrganizersInTx(db, {
+      sessionId: lookup.session_id,
+      registrationId,
+      type: 'INVITE_DECLINED',
+      title: 'Sinh viên đã từ chối lời mời',
+      message: `${svUser?.full_name || 'Sinh viên'} (${svUser?.email || ''}) đã từ chối lời mời tham dự "${sessInfo?.label || ''}" (${sessInfo?.workshop_title || ''})${seatLabel ? ` (ghế ${seatLabel})` : ''}.`,
+      nowIso,
+    });
 
     const updated = db
       .prepare('SELECT * FROM registrations WHERE id = ?')
@@ -2878,7 +2960,8 @@ export function suggestStudentsForInvite(db, { query = '', sessionId = null } = 
     .prepare(
       `SELECT LOWER(email) as email, status
        FROM email_invitations
-       WHERE session_id = ?`
+       WHERE session_id = ?
+         AND status IN ('SENT', 'ACCEPTED')`
     )
     .all(sessionId);
   const emailMap = new Map(emailRows.map((e) => [e.email, e.status]));
@@ -2891,7 +2974,7 @@ export function suggestStudentsForInvite(db, { query = '', sessionId = null } = 
 
 export async function inviteByEmail(
   db,
-  { sessionId, email, actorId, now = new Date() }
+  { sessionId, email, seatNo = null, actorId, now = new Date() }
 ) {
   const cleanEmail = email !== undefined && email !== null ? String(email).trim().toLowerCase() : '';
   if (
@@ -2901,6 +2984,15 @@ export async function inviteByEmail(
     !EMAIL_REGEX.test(cleanEmail)
   ) {
     throw new AppError(400, 'INVALID_EMAIL', 'Địa chỉ email không đúng định dạng.');
+  }
+
+  let requestedSeatNo = null;
+  if (seatNo !== undefined && seatNo !== null && String(seatNo).trim() !== '') {
+    const parsedSeat = Number(seatNo);
+    if (!Number.isInteger(parsedSeat) || parsedSeat < 1) {
+      throw new AppError(400, 'INVALID_SEAT_NO', 'Số ghế mời không hợp lệ.');
+    }
+    requestedSeatNo = parsedSeat;
   }
 
   return withSessionTransaction(db, sessionId, () => {
@@ -2930,6 +3022,14 @@ export async function inviteByEmail(
       throw new AppError(409, 'SESSION_ENDED', 'Ca workshop đã kết thúc.');
     }
 
+    if (requestedSeatNo !== null && requestedSeatNo > session.capacity) {
+      throw new AppError(
+        400,
+        'INVALID_SEAT_NO',
+        `Số ghế mời phải nằm trong khoảng 1 đến ${session.capacity}.`
+      );
+    }
+
     sweepSessionExpiredInvitesInTx(db, sessionId, now);
 
     const existingEmailInvite = db
@@ -2948,25 +3048,52 @@ export async function inviteByEmail(
       );
     }
 
-    if (existingEmailInvite && existingEmailInvite.status !== 'EXPIRED') {
-      throw new AppError(
-        409,
-        'ALREADY_INVITED',
-        `Email ${cleanEmail} đã được gửi lời mời cho ca này rồi.`
-      );
+    if (existingEmailInvite) {
+      const linkedReg = existingEmailInvite.registration_id
+        ? db.prepare('SELECT * FROM registrations WHERE id = ?').get(existingEmailInvite.registration_id)
+        : null;
+      const isPendingInvite =
+        existingEmailInvite.status === 'SENT' && (!linkedReg || linkedReg.status === 'INVITED');
+      const isActiveAccepted =
+        existingEmailInvite.status === 'ACCEPTED' &&
+        linkedReg &&
+        ['CONFIRMED', 'ATTENDED', 'NO_SHOW'].includes(linkedReg.status);
+      if (isPendingInvite || isActiveAccepted) {
+        throw new AppError(
+          409,
+          'ALREADY_INVITED',
+          `Email ${cleanEmail} đã được gửi lời mời cho ca này rồi.`
+        );
+      }
     }
 
     const guestSet = getGuestSeatSetInTx(db, sessionId);
-    const occupiedCount = db
+    const usedSeatRows = db
       .prepare(
-        `SELECT COUNT(*) as cnt
+        `SELECT seat_no
          FROM registrations
          WHERE session_id = ?
            AND status IN ('CONFIRMED', 'INVITED', 'ATTENDED', 'NO_SHOW')`
       )
-      .get(sessionId).cnt;
+      .all(sessionId);
+    const usedSeats = new Set(usedSeatRows.map((r) => r.seat_no).filter(Boolean));
 
-    const availableSlots = session.capacity - guestSet.size - occupiedCount;
+    const pendingUnlinkedInvites = db
+      .prepare(
+        `SELECT id, preferred_seat_no
+         FROM email_invitations
+         WHERE session_id = ?
+           AND status = 'SENT'
+           AND registration_id IS NULL
+           AND id != ?`
+      )
+      .all(sessionId, existingEmailInvite?.id || 0);
+    const reservedPreferredSeats = new Set(
+      pendingUnlinkedInvites.map((r) => r.preferred_seat_no).filter(Boolean)
+    );
+
+    const availableSlots =
+      session.capacity - guestSet.size - usedSeatRows.length - pendingUnlinkedInvites.length;
     if (availableSlots <= 0) {
       throw new AppError(
         409,
@@ -2975,6 +3102,32 @@ export async function inviteByEmail(
       );
     }
 
+    if (requestedSeatNo !== null) {
+      if (guestSet.has(requestedSeatNo)) {
+        throw new AppError(409, 'SEAT_TAKEN', 'Ghế này đã được giữ cho khách mời.');
+      }
+      if (usedSeats.has(requestedSeatNo)) {
+        throw new AppError(409, 'SEAT_TAKEN', 'Ghế này đã có sinh viên giữ hoặc xác nhận.');
+      }
+      if (reservedPreferredSeats.has(requestedSeatNo)) {
+        throw new AppError(
+          409,
+          'SEAT_TAKEN',
+          'Ghế này đang được giữ cho một lời mời qua email khác.'
+        );
+      }
+    }
+
+    const pickFreeSeat = () => {
+      if (requestedSeatNo !== null) return requestedSeatNo;
+      for (let s = 1; s <= session.capacity; s += 1) {
+        if (!guestSet.has(s) && !usedSeats.has(s) && !reservedPreferredSeats.has(s)) {
+          return s;
+        }
+      }
+      return null;
+    };
+
     const windowMs = (session.invite_window_minutes || 1440) * 60 * 1000;
     const startMs = new Date(session.start_at).getTime();
     const endMs = new Date(session.end_at).getTime();
@@ -2982,7 +3135,7 @@ export async function inviteByEmail(
     const deadlineIso = new Date(Math.min(nowMs + windowMs, cutoffMs)).toISOString();
 
     let registrationId = null;
-    let assignedSeatNo = null;
+    let assignedSeatNo = pickFreeSeat();
 
     if (targetUser) {
       const existingReg = db
@@ -3004,13 +3157,15 @@ export async function inviteByEmail(
 
       checkScheduleConflictInTx(db, { userId: targetUser.id, session });
 
-      assignedSeatNo = getNextAvailableSeatNoInTx(
-        db,
-        sessionId,
-        session.capacity,
-        null,
-        guestSet
-      );
+      if (!assignedSeatNo) {
+        assignedSeatNo = getNextAvailableSeatNoInTx(
+          db,
+          sessionId,
+          session.capacity,
+          requestedSeatNo,
+          guestSet
+        );
+      }
 
       if (existingReg && existingReg.status === 'WAITLISTED') {
         registrationId = existingReg.id;
@@ -3053,6 +3208,8 @@ export async function inviteByEmail(
         ).run(registrationId, sessionId, targetUser.id, actorId, nowIso);
       }
 
+      const cols = session.seat_cols || getDefaultGridCols(session.capacity);
+      const seatLabel = assignedSeatNo ? formatSeatCode(assignedSeatNo, cols) : null;
       db.prepare(
         `INSERT INTO notifications (
           user_id, session_id, registration_id, type, title, message, is_read, created_at
@@ -3063,7 +3220,7 @@ export async function inviteByEmail(
         sessionId,
         registrationId,
         'Lời mời tham dự workshop qua email',
-        `Ban tổ chức mời bạn tham dự "${session.label}" (${session.workshop_title}). Vui lòng xác nhận trước ${formatViDateTime(deadlineIso)}.`,
+        `Ban tổ chức mời bạn tham dự "${session.label}" (${session.workshop_title})${seatLabel ? ` tại ghế ${seatLabel}` : ''}. Vui lòng xác nhận trước ${formatViDateTime(deadlineIso)}.`,
         nowIso
       );
     }
@@ -3072,19 +3229,34 @@ export async function inviteByEmail(
     if (existingEmailInvite) {
       db.prepare(
         `UPDATE email_invitations
-         SET user_id = ?, registration_id = ?, status = 'SENT', invited_by = ?, created_at = ?
+         SET user_id = ?, registration_id = ?, preferred_seat_no = ?, status = 'SENT', invited_by = ?, created_at = ?
          WHERE id = ?`
-      ).run(targetUser?.id || null, registrationId, actorId, nowIso, existingEmailInvite.id);
+      ).run(
+        targetUser?.id || null,
+        registrationId,
+        assignedSeatNo,
+        actorId,
+        nowIso,
+        existingEmailInvite.id
+      );
       invitationId = existingEmailInvite.id;
     } else {
       const invRes = db
         .prepare(
           `INSERT INTO email_invitations (
-            session_id, email, user_id, registration_id, status, invited_by, created_at
+            session_id, email, user_id, registration_id, preferred_seat_no, status, invited_by, created_at
           )
-          VALUES (?, ?, ?, ?, 'SENT', ?, ?)`
+          VALUES (?, ?, ?, ?, ?, 'SENT', ?, ?)`
         )
-        .run(sessionId, cleanEmail, targetUser?.id || null, registrationId, actorId, nowIso);
+        .run(
+          sessionId,
+          cleanEmail,
+          targetUser?.id || null,
+          registrationId,
+          assignedSeatNo,
+          actorId,
+          nowIso
+        );
       invitationId = Number(invRes.lastInsertRowid);
     }
 
@@ -3103,6 +3275,75 @@ export async function inviteByEmail(
       account_found: Boolean(targetUser),
       seat_no: assignedSeatNo,
     };
+  });
+}
+
+export async function revokeEmailInvitation(
+  db,
+  { sessionId, inviteId, actorId, now = new Date() }
+) {
+  return withSessionTransaction(db, sessionId, () => {
+    const nowIso = now.toISOString();
+    const inv = db
+      .prepare('SELECT * FROM email_invitations WHERE id = ? AND session_id = ?')
+      .get(inviteId, sessionId);
+
+    if (!inv) {
+      throw new AppError(404, 'INVITE_NOT_FOUND', 'Không tìm thấy lời mời cần thu hồi.');
+    }
+
+    if (inv.registration_id) {
+      const reg = db
+        .prepare('SELECT * FROM registrations WHERE id = ?')
+        .get(inv.registration_id);
+      if (reg) {
+        if (['CONFIRMED', 'ATTENDED', 'NO_SHOW'].includes(reg.status)) {
+          throw new AppError(
+            409,
+            'INVITE_ALREADY_ACCEPTED',
+            'Sinh viên đã xác nhận chỗ, không thể thu hồi lời mời.'
+          );
+        }
+        if (reg.status === 'INVITED') {
+          db.prepare(
+            `UPDATE registrations
+             SET status = 'CANCELLED',
+                 seat_no = NULL,
+                 invite_expires_at = NULL,
+                 cancelled_at = ?,
+                 updated_at = ?
+             WHERE id = ?`
+          ).run(nowIso, nowIso, reg.id);
+
+          db.prepare(
+            `INSERT INTO registration_history (
+              registration_id, session_id, user_id, old_status, new_status, actor_id, actor_type, reason, created_at
+            )
+            VALUES (?, ?, ?, 'INVITED', 'CANCELLED', ?, 'BTC', 'Ban tổ chức thu hồi lời mời qua email', ?)`
+          ).run(reg.id, sessionId, reg.user_id, actorId, nowIso);
+
+          promoteWaitlistInTx(db, sessionId, now);
+        }
+      }
+    }
+
+    db.prepare(
+      `UPDATE email_invitations
+       SET status = 'CANCELLED'
+       WHERE id = ?`
+    ).run(inviteId);
+
+    const updated = db
+      .prepare(
+        `SELECT ei.*, u.full_name, u.student_code, r.status as registration_status, r.seat_no as registration_seat_no
+         FROM email_invitations ei
+         LEFT JOIN users u ON u.id = ei.user_id
+         LEFT JOIN registrations r ON r.id = ei.registration_id
+         WHERE ei.id = ?`
+      )
+      .get(inviteId);
+
+    return { invitation: updated };
   });
 }
 
@@ -3147,7 +3388,7 @@ export async function linkPendingEmailInvitationsForUser(
         db,
         item.session_id,
         item.capacity,
-        null,
+        item.preferred_seat_no || null,
         guestSet
       );
       if (!seatNo) return;

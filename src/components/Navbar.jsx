@@ -19,6 +19,8 @@ const NOTIF_BADGE = {
   INVITE_EXPIRED: 'bg-stone-100 text-stone-700',
   SCHEDULE_CHANGED: 'bg-sky-100 text-sky-800',
   REGISTRATION_CONFIRMED: 'bg-emerald-100 text-emerald-800',
+  INVITE_CONFIRMED: 'bg-emerald-100 text-emerald-800',
+  INVITE_DECLINED: 'bg-rose-100 text-rose-800',
 };
 
 const NOTIF_LABEL = {
@@ -26,6 +28,8 @@ const NOTIF_LABEL = {
   INVITE_EXPIRED: 'Hết hạn',
   SCHEDULE_CHANGED: 'Cập nhật lịch',
   REGISTRATION_CONFIRMED: 'Đã xác nhận',
+  INVITE_CONFIRMED: 'Đã nhận lời mời',
+  INVITE_DECLINED: 'Từ chối lời mời',
 };
 
 export function Navbar() {

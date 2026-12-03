@@ -395,6 +395,26 @@ export function StudentWorkshopsPage() {
                   (sum, s) => sum + s.capacity,
                   0
                 );
+                let closedSummaryText = 'Hiện chưa mở đăng ký';
+                let closedSummaryColor = 'text-slate-400';
+                if (openCount === 0) {
+                  if (sessions.length === 0) {
+                    closedSummaryText = 'Chưa có ca tổ chức';
+                  } else if (sessions.some((s) => s.phase === 'ONGOING')) {
+                    closedSummaryText = 'Đang diễn ra';
+                    closedSummaryColor = 'text-sky-700';
+                  } else if (sessions.some((s) => s.phase === 'UPCOMING')) {
+                    closedSummaryText = 'Hiện chưa mở đăng ký';
+                  } else if (sessions.some((s) => s.phase === 'CLOSED')) {
+                    closedSummaryText = 'Đã đóng đăng ký';
+                  } else if (sessions.every((s) => s.phase === 'CANCELLED')) {
+                    closedSummaryText = 'Đã hủy';
+                    closedSummaryColor = 'text-rose-600';
+                  } else if (sessions.some((s) => s.phase === 'ENDED')) {
+                    closedSummaryText = 'Đã kết thúc';
+                    closedSummaryColor = 'text-slate-500';
+                  }
+                }
                 const myActiveReg = sessions.find(
                   (s) =>
                     s.my_registration &&
@@ -443,15 +463,15 @@ export function StudentWorkshopsPage() {
                       <div className="mt-5 flex items-center justify-between border-t border-slate-100 pt-3.5 text-xs">
                         <span
                           className={`font-semibold ${
-                            openCount > 0 ? 'text-emerald-700' : 'text-slate-400'
+                            openCount > 0 ? 'text-emerald-700' : closedSummaryColor
                           }`}
                         >
                           {openCount > 0
                             ? `${openCount} ca mở · Trống ${totalFreeSeats}/${totalOpenCapacity}`
-                            : 'Hiện chưa mở đăng ký'}
+                            : closedSummaryText}
                         </span>
                         <span className="inline-flex items-center gap-1 font-semibold text-indigo-600 group-hover:translate-x-0.5 transition">
-                          Chọn ca
+                          {openCount > 0 ? 'Chọn ca' : 'Xem chi tiết'}
                           <ArrowRight className="h-3.5 w-3.5" />
                         </span>
                       </div>
@@ -541,7 +561,7 @@ export function StudentWorkshopsPage() {
                           )}
                         </span>
                         <span className="inline-flex items-center gap-1 font-semibold text-indigo-600 group-hover:translate-x-0.5 transition">
-                          Chọn ghế
+                          {s.is_registration_open ? 'Chọn ghế' : 'Xem sơ đồ'}
                           <ArrowRight className="h-3.5 w-3.5" />
                         </span>
                       </div>

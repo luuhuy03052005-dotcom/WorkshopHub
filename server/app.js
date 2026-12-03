@@ -32,6 +32,7 @@ import {
   markAttendance,
   registerForSession,
   removeGuestSeat,
+  revokeEmailInvitation,
   suggestStudentsForInvite,
   sweepAllAutomations,
   updateLocation,
@@ -593,10 +594,34 @@ export function createApp({ db, getNow = () => new Date() }) {
       const result = await inviteByEmail(db, {
         sessionId,
         email: req.body?.email,
+        seatNo: req.body?.seat_no ?? null,
         actorId: req.user.id,
         now: getNow(),
       });
       res.status(201).json(result);
+    })
+  );
+
+  app.delete(
+    '/api/btc/sessions/:sessionId/invite-email/:inviteId',
+    requireAuth,
+    requireRole('BTC'),
+    asyncHandler(async (req, res) => {
+      const sessionId = Number(req.params.sessionId);
+      const inviteId = Number(req.params.inviteId);
+      if (!Number.isInteger(sessionId) || sessionId <= 0) {
+        throw new AppError(400, 'INVALID_SESSION_ID', 'Mã ca không hợp lệ.');
+      }
+      if (!Number.isInteger(inviteId) || inviteId <= 0) {
+        throw new AppError(400, 'INVALID_INVITE_ID', 'Mã lời mời không hợp lệ.');
+      }
+      const result = await revokeEmailInvitation(db, {
+        sessionId,
+        inviteId,
+        actorId: req.user.id,
+        now: getNow(),
+      });
+      res.json(result);
     })
   );
 

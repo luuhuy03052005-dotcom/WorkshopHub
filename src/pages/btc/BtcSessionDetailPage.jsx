@@ -31,7 +31,7 @@ import {
   SessionPhaseBadge,
   StatusBadge,
 } from '../../components/StatusBadge.jsx';
-import { SeatMap } from '../../components/SeatMap.jsx';
+import { SeatMap, formatSeatLabel } from '../../components/SeatMap.jsx';
 import {
   validateEmailField,
   validateGuestSeatForm,
@@ -80,13 +80,15 @@ export function BtcSessionDetailPage() {
   const [guestErrors, setGuestErrors] = useState({});
   const [savingGuestSeat, setSavingGuestSeat] = useState(false);
 
-  // Email invite + quick autocomplete
+  // Email invite + quick autocomplete + seat selection
   const [inviteEmail, setInviteEmail] = useState('');
+  const [inviteSeatNo, setInviteSeatNo] = useState(null);
   const [inviteEmailError, setInviteEmailError] = useState('');
   const [inviteSuggestions, setInviteSuggestions] = useState([]);
   const [suggestOpen, setSuggestOpen] = useState(false);
   const [activeSuggestIdx, setActiveSuggestIdx] = useState(-1);
   const [sendingInvite, setSendingInvite] = useState(false);
+  const [busyInviteId, setBusyInviteId] = useState(null);
   const suggestBoxRef = useRef(null);
 
   const loadDetail = useCallback(
@@ -234,23 +236,32 @@ export function BtcSessionDetailPage() {
     }
   };
 
-  const handleSendEmailInvite = async (e) => {
-    e.preventDefault();
-    const errMsg = validateEmailField(inviteEmail);
-    setInviteEmailError(errMsg);
-    if (errMsg) return;
+  const sendEmailInviteRequest = async (emailVal, seatNoVal = null) => {
     setSendingInvite(true);
     try {
+      const payload = { email: emailVal.trim().toLowerCase() };
+      if (seatNoVal) {
+        payload.seat_no = Number(seatNoVal);
+      }
       const res = await apiFetch(`/api/btc/sessions/${sessionId}/invite-email`, {
         method: 'POST',
-        body: { email: inviteEmail.trim().toLowerCase() },
+        body: payload,
       });
+      const assignedLabel =
+        res.seat_no && detail?.session
+          ? formatSeatLabel(
+              res.seat_no,
+              detail.session.capacity,
+              detail.session.seat_cols
+            )
+          : null;
       showToast(
         res.account_found
-          ? `Đã gửi lời mời giữ chỗ đến ${res.invitation.email}.`
-          : `Đã gửi lời mời đến ${res.invitation.email}.`
+          ? `Đã gửi lời mời giữ chỗ${assignedLabel ? ` (ghế ${assignedLabel})` : ''} đến ${res.invitation.email}.`
+          : `Đã gửi lời mời${assignedLabel ? ` (dự kiến ghế ${assignedLabel})` : ''} đến ${res.invitation.email}.`
       );
       setInviteEmail('');
+      setInviteSeatNo(null);
       setInviteEmailError('');
       setSuggestOpen(false);
       await loadDetail(true);
@@ -259,6 +270,29 @@ export function BtcSessionDetailPage() {
       showToast(err.message, 'error');
     } finally {
       setSendingInvite(false);
+    }
+  };
+
+  const handleSendEmailInvite = async (e) => {
+    e.preventDefault();
+    const errMsg = validateEmailField(inviteEmail);
+    setInviteEmailError(errMsg);
+    if (errMsg) return;
+    await sendEmailInviteRequest(inviteEmail, inviteSeatNo);
+  };
+
+  const handleRevokeEmailInvite = async (inv) => {
+    setBusyInviteId(inv.id);
+    try {
+      await apiFetch(`/api/btc/sessions/${sessionId}/invite-email/${inv.id}`, {
+        method: 'DELETE',
+      });
+      showToast(`Đã thu hồi lời mời gửi tới ${inv.email}.`);
+      await loadDetail(true);
+    } catch (err) {
+      showToast(err.message, 'error');
+    } finally {
+      setBusyInviteId(null);
     }
   };
 
@@ -374,6 +408,33 @@ export function BtcSessionDetailPage() {
     rosters.confirmed.length + rosters.invited.length + guestSeats.length
   );
   const attendanceOpen = new Date(session.start_at).getTime() <= Date.now();
+  const canInviteByEmail = session.phase !== 'ENDED' && session.phase !== 'CANCELLED';
+
+  const unlinkedInviteHolders = emailInvitations
+    .filter(
+      (ei) =>
+        ei.status === 'SENT' &&
+        !ei.registration_id &&
+        ei.preferred_seat_no
+    )
+    .map((ei) => ({
+      seat_no: ei.preferred_seat_no,
+      full_name: ei.full_name || ei.email,
+      status: 'INVITED',
+    }));
+  const mapInvitedHolders = [...rosters.invited, ...unlinkedInviteHolders];
+
+  const occupiedSeatNos = new Set([
+    ...guestSeats.map((g) => g.seat_no),
+    ...rosters.confirmed.map((r) => r.seat_no).filter(Boolean),
+    ...mapInvitedHolders.map((r) => r.seat_no).filter(Boolean),
+  ]);
+  const freeSeatNumbers = [];
+  for (let sn = 1; sn <= session.capacity; sn += 1) {
+    if (!occupiedSeatNos.has(sn)) freeSeatNumbers.push(sn);
+  }
+  const activeInviteSeatNo =
+    inviteSeatNo && !occupiedSeatNos.has(inviteSeatNo) ? inviteSeatNo : null;
 
   return (
     <div className="mx-auto max-w-7xl px-4 py-8 sm:px-6 lg:px-8">
@@ -483,7 +544,9 @@ export function BtcSessionDetailPage() {
                 </h2>
                 <p className="text-xs text-slate-500">
                   {session.can_edit_guest_seats
-                    ? 'Chọn ghế có người để xem chi tiết, hoặc chọn ghế trống để đánh dấu ghế khách mời.'
+                    ? 'Chọn ghế có người để xem chi tiết, hoặc chọn ghế trống để đánh dấu ghế khách mời / chọn ghế mời.'
+                    : canInviteByEmail
+                    ? 'Chọn ghế có người để xem chi tiết, hoặc chọn ghế trống để gán ghế cho lời mời qua email.'
                     : 'Chọn vào từng ghế để xem thông tin người giữ chỗ.'}
                 </p>
               </div>
@@ -570,6 +633,19 @@ export function BtcSessionDetailPage() {
                         }`}
                       />
                       <div className="flex items-center gap-2">
+                        {canInviteByEmail && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setInviteSeatNo(guestSeatDraft.seatNo);
+                              setGuestSeatDraft(null);
+                              setGuestErrors({});
+                            }}
+                            className="rounded-lg border border-indigo-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-indigo-700 hover:bg-indigo-50"
+                          >
+                            Chọn ghế này để mời
+                          </button>
+                        )}
                         <button
                           type="submit"
                           disabled={savingGuestSeat}
@@ -604,11 +680,14 @@ export function BtcSessionDetailPage() {
               seatCols={session.seat_cols}
               guestSeats={guestSeats}
               holders={rosters.confirmed}
-              invitedHolders={rosters.invited}
+              invitedHolders={mapInvitedHolders}
+              interactiveAvailable={canInviteByEmail}
               interactiveGuestEdit={session.can_edit_guest_seats}
               selectedSeatIndex={
                 guestSeatDraft
                   ? guestSeatDraft.seatNo - 1
+                  : activeInviteSeatNo
+                  ? activeInviteSeatNo - 1
                   : selectedSeatInfo?.index ?? null
               }
               onSelectSeat={(index, meta) => {
@@ -626,6 +705,9 @@ export function BtcSessionDetailPage() {
                     label: meta.label,
                     existingGuest: meta.guest || null,
                   });
+                } else if (canInviteByEmail && meta.kind === 'EMPTY') {
+                  setSelectedSeatInfo(null);
+                  setInviteSeatNo((prev) => (prev === index + 1 ? null : index + 1));
                 }
               }}
             />
@@ -746,6 +828,23 @@ export function BtcSessionDetailPage() {
                 )}
               </div>
 
+              <select
+                value={activeInviteSeatNo ?? ''}
+                disabled={!canInviteByEmail}
+                onChange={(e) =>
+                  setInviteSeatNo(e.target.value ? Number(e.target.value) : null)
+                }
+                aria-label="Chọn ghế mời"
+                className="rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-700 focus:border-indigo-600 focus:outline-none disabled:bg-slate-50"
+              >
+                <option value="">Tự chọn ghế trống</option>
+                {freeSeatNumbers.map((sn) => (
+                  <option key={sn} value={sn}>
+                    Ghế {formatSeatLabel(sn, session.capacity, session.seat_cols)}
+                  </option>
+                ))}
+              </select>
+
               <button
                 type="submit"
                 disabled={
@@ -766,26 +865,68 @@ export function BtcSessionDetailPage() {
                   Đã gửi ({emailInvitations.length})
                 </p>
                 <div className="flex flex-wrap gap-2">
-                  {emailInvitations.map((inv) => (
-                    <div
-                      key={inv.id}
-                      className="inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs"
-                    >
-                      <span className="font-medium text-slate-800">
-                        {inv.full_name ? `${inv.full_name} (${inv.email})` : inv.email}
-                      </span>
-                      <StatusBadge
-                        status={
-                          inv.registration_status ||
-                          (inv.status === 'ACCEPTED'
-                            ? 'CONFIRMED'
-                            : inv.status === 'EXPIRED'
-                            ? 'EXPIRED'
-                            : 'INVITED')
-                        }
-                      />
-                    </div>
-                  ))}
+                  {emailInvitations.map((inv) => {
+                    const displayStatus =
+                      inv.registration_status ||
+                      (inv.status === 'ACCEPTED'
+                        ? 'CONFIRMED'
+                        : inv.status === 'CANCELLED'
+                        ? 'CANCELLED'
+                        : inv.status === 'EXPIRED'
+                        ? 'EXPIRED'
+                        : 'INVITED');
+                    const invSeatNo = inv.registration_seat_no || inv.preferred_seat_no;
+                    const invSeatLabel =
+                      invSeatNo && !['CANCELLED', 'EXPIRED'].includes(displayStatus)
+                        ? formatSeatLabel(invSeatNo, session.capacity, session.seat_cols)
+                        : null;
+                    const canRevoke =
+                      canInviteByEmail &&
+                      inv.status === 'SENT' &&
+                      displayStatus === 'INVITED';
+                    const canResend =
+                      canInviteByEmail &&
+                      ['CANCELLED', 'EXPIRED'].includes(displayStatus);
+
+                    return (
+                      <div
+                        key={inv.id}
+                        className="inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs"
+                      >
+                        <span className="font-medium text-slate-800">
+                          {inv.full_name ? `${inv.full_name} (${inv.email})` : inv.email}
+                          {invSeatLabel && (
+                            <span className="ml-1.5 font-semibold text-indigo-700">
+                              · Ghế {invSeatLabel}
+                            </span>
+                          )}
+                        </span>
+                        <StatusBadge status={displayStatus} />
+                        {canRevoke && (
+                          <button
+                            type="button"
+                            disabled={busyInviteId === inv.id}
+                            onClick={() => handleRevokeEmailInvite(inv)}
+                            className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-white px-2 py-0.5 text-[11px] font-semibold text-rose-700 hover:bg-rose-50 disabled:opacity-50"
+                          >
+                            <X className="h-3 w-3" />
+                            Thu hồi
+                          </button>
+                        )}
+                        {canResend && (
+                          <button
+                            type="button"
+                            disabled={sendingInvite}
+                            onClick={() => sendEmailInviteRequest(inv.email, activeInviteSeatNo)}
+                            className="inline-flex items-center gap-1 rounded-lg border border-indigo-200 bg-white px-2 py-0.5 text-[11px] font-semibold text-indigo-700 hover:bg-indigo-50 disabled:opacity-50"
+                          >
+                            <RotateCcw className="h-3 w-3" />
+                            Gửi lại
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
                 </div>
               </div>
             )}
