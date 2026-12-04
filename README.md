@@ -114,6 +114,17 @@ npm start
 
 - Ứng dụng chạy toàn bộ (API + giao diện build trong `dist/`) tại: **http://127.0.0.1:3005**.
 
+### Triển khai lên Vercel (SPA + Serverless Function)
+
+Dự án đã được cấu hình sẵn để deploy trên Vercel:
+
+- [vercel.json](vercel.json): cấu hình `buildCommand` (`npm run build`), `outputDirectory` (`dist`) và rewrite mọi route frontend (`/login`, `/sv/...`, `/btc/...`) về `/index.html`, giữ nguyên đường dẫn `/api/*`.
+- [api/[...all].js](api/[...all].js): Serverless Function wrapper cho toàn bộ Express API `/api/*`.
+- `"engines": { "node": "24.x" }` trong [package.json](package.json) đảm bảo Vercel chạy Node 24 có sẵn `node:sqlite`.
+- Khi chạy trên môi trường `VERCEL`, DB SQLite tự động đặt tại `/tmp/workshop.db` (khởi tạo & nạp dữ liệu mẫu ở lần cold start).
+
+> **Lưu ý:** Trên Vercel Serverless, `/tmp/workshop.db` là lưu trữ tạm theo từng instance container (sẽ khởi tạo lại khi cold start hoặc khi scale nhiều container). Với nhu cầu lưu trữ bền vững lâu dài cho nhiều người dùng cùng lúc, nên triển khai lên máy chủ Node.js có ổ đĩa bền vững (Render, Railway, VPS) hoặc chuyển database sang Postgres/Turso.
+
 ### Tất cả npm scripts
 
 | Lệnh | Tác dụng |
@@ -136,6 +147,7 @@ Các biến môi trường đều có giá trị mặc định an toàn để ch
 | `PORT` | `3005` | Cổng lắng nghe của Express HTTP server |
 | `HOST` | `127.0.0.1` | Địa chỉ host lắng nghe của server |
 | `API_PORT` | `3005` | Cổng backend mà Vite dev proxy trỏ tới |
+| `DB_PATH` | `data/workshop.db` (hoặc `/tmp/workshop.db` trên Vercel) | Đường dẫn file SQLite |
 | `JWT_SECRET` | `workshophub-production-secret-key-2026` | Khóa bí mật ký và xác thực JWT HMAC-SHA256 |
 | `NODE_ENV` | *(trống)* | Đặt `production` (tự động qua `npm start`) để server phục vụ static `dist/` |
 

@@ -4,6 +4,9 @@
   "private": true,
   "type": "module",
   "description": "Hệ thống điều phối đăng ký workshop có giới hạn chỗ (Đề tài 08)",
+  "engines": {
+    "node": "24.x"
+  },
   "scripts": {
     "dev": "concurrently -k -n SERVER,CLIENT -c cyan,green \"node --no-warnings=ExperimentalWarning --watch server/index.js\" \"vite\"",
     "server": "node --no-warnings=ExperimentalWarning server/index.js",

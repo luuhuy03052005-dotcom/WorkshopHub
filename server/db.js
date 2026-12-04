@@ -32,8 +32,12 @@ export function getDefaultGridCols(capacity) {
 }
 
 export function createDatabase(dbPath) {
-  const resolvedPath =
-    dbPath || path.resolve(process.cwd(), 'data', 'workshop.db');
+  const defaultPath = process.env.DB_PATH
+    ? path.resolve(process.env.DB_PATH)
+    : process.env.VERCEL
+    ? '/tmp/workshop.db'
+    : path.resolve(process.cwd(), 'data', 'workshop.db');
+  const resolvedPath = dbPath || defaultPath;
 
   if (resolvedPath !== ':memory:') {
     fs.mkdirSync(path.dirname(resolvedPath), { recursive: true });
