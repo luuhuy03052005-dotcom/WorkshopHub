@@ -29,44 +29,50 @@ export class SessionLockManager {
 
 export const sessionLock = new SessionLockManager();
 
-export function runImmediateTransaction(db, fn) {
-  if (db._inTxDepth && db._inTxDepth > 0) {
-    const spName = `sp_${db._inTxDepth}`;
-    db._inTxDepth += 1;
-    db.exec(`SAVEPOINT ${spName}`);
-    try {
-      const result = fn();
-      db.exec(`RELEASE SAVEPOINT ${spName}`);
-      return result;
-    } catch (err) {
-      db.exec(`ROLLBACK TO SAVEPOINT ${spName}`);
-      db.exec(`RELEASE SAVEPOINT ${spName}`);
-      throw err;
-    } finally {
-      db._inTxDepth -= 1;
-    }
+async function runMongoTransaction(db, sessionId, fn) {
+  const client = db?._mongoClient;
+  if (!client || db._supportsTransactions === false) {
+    return fn(null);
   }
 
-  db._inTxDepth = 1;
-  db.exec('BEGIN IMMEDIATE');
+  const clientSession = client.startSession();
   try {
-    const result = fn();
-    db.exec('COMMIT');
-    return result;
+    let outcome;
+    await clientSession.withTransaction(async () => {
+      if (sessionId !== null && sessionId !== undefined) {
+        await db.collection('sessions').updateOne(
+          { id: Number(sessionId) },
+          { $inc: { _tx_seq: 1 } },
+          { session: clientSession }
+        );
+      }
+      outcome = await fn(clientSession);
+    });
+    return outcome;
   } catch (err) {
-    try {
-      db.exec('ROLLBACK');
-    } catch {
-      // ignore
+    const msg = String(err?.message || '');
+    if (
+      err?.code === 20 ||
+      err?.codeName === 'IllegalOperation' ||
+      msg.includes('Transaction numbers are only allowed on a replica set')
+    ) {
+      db._supportsTransactions = false;
+      return fn(null);
     }
     throw err;
   } finally {
-    db._inTxDepth = 0;
+    await clientSession.endSession();
   }
+}
+
+export async function runImmediateTransaction(db, fn) {
+  return sessionLock.runExclusive('global', () =>
+    runMongoTransaction(db, null, fn)
+  );
 }
 
 export async function withSessionTransaction(db, sessionId, fn) {
   return sessionLock.runExclusive(`session:${sessionId}`, () =>
-    runImmediateTransaction(db, fn)
+    runMongoTransaction(db, sessionId, fn)
   );
 }

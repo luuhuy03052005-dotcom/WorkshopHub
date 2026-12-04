@@ -84,39 +84,51 @@ export function verifyToken(token) {
 }
 
 export function createAuthMiddleware(db) {
-  const requireAuth = (req, res, next) => {
-    const authHeader = req.headers.authorization || '';
-    const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : null;
-    if (!token) {
-      return res.status(401).json({
-        error: 'UNAUTHORIZED',
-        message: 'Vui lòng đăng nhập để tiếp tục.',
-      });
+  const requireAuth = async (req, res, next) => {
+    try {
+      const authHeader = req.headers.authorization || '';
+      const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : null;
+      if (!token) {
+        return res.status(401).json({
+          error: 'UNAUTHORIZED',
+          message: 'Vui lòng đăng nhập để tiếp tục.',
+        });
+      }
+
+      const decoded = verifyToken(token);
+      if (!decoded || !decoded.sub) {
+        return res.status(401).json({
+          error: 'INVALID_TOKEN',
+          message: 'Phiên đăng nhập không hợp lệ hoặc đã hết hạn.',
+        });
+      }
+
+      const user = await db.collection('users').findOne(
+        { id: Number(decoded.sub) },
+        {
+          projection: {
+            _id: 0,
+            id: 1,
+            full_name: 1,
+            email: 1,
+            role: 1,
+            student_code: 1,
+          },
+        }
+      );
+
+      if (!user) {
+        return res.status(401).json({
+          error: 'USER_NOT_FOUND',
+          message: 'Tài khoản không tồn tại.',
+        });
+      }
+
+      req.user = user;
+      next();
+    } catch (err) {
+      next(err);
     }
-
-    const decoded = verifyToken(token);
-    if (!decoded || !decoded.sub) {
-      return res.status(401).json({
-        error: 'INVALID_TOKEN',
-        message: 'Phiên đăng nhập không hợp lệ hoặc đã hết hạn.',
-      });
-    }
-
-    const user = db
-      .prepare(
-        'SELECT id, full_name, email, role, student_code FROM users WHERE id = ?'
-      )
-      .get(decoded.sub);
-
-    if (!user) {
-      return res.status(401).json({
-        error: 'USER_NOT_FOUND',
-        message: 'Tài khoản không tồn tại.',
-      });
-    }
-
-    req.user = user;
-    next();
   };
 
   const requireRole = (...allowedRoles) => {

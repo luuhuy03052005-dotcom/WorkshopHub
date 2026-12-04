@@ -1,6 +1,6 @@
 # WorkshopHub — Hệ thống Điều phối Đăng ký Workshop Có Giới Hạn Chỗ (Đề tài 08)
 
-Ứng dụng Web full-stack thống nhất trên **React 18 + Express + SQLite (`node:sqlite`)**, giải quyết bài toán điều phối đăng ký workshop có giới hạn chỗ ngồi theo sơ đồ ghế rạp, hàng chờ FIFO tự động, lời mời giữ chỗ có thời hạn, mời tham dự qua email kèm chọn ghế cụ thể, điểm danh, đối chiếu chỗ và thống kê hậu kiểm theo tài liệu PRD (`F01–F15`, `LN1–LN6`, `BR01–BR08`, `NFR01–NFR06`).
+Ứng dụng Web full-stack thống nhất trên **React 18 + Express + MongoDB (MongoDB Atlas / Driver `mongodb`)**, giải quyết bài toán điều phối đăng ký workshop có giới hạn chỗ ngồi theo sơ đồ ghế rạp, hàng chờ FIFO tự động, lời mời giữ chỗ có thời hạn, mời tham dự qua email kèm chọn ghế cụ thể, điểm danh, đối chiếu chỗ và thống kê hậu kiểm theo tài liệu PRD (`F01–F15`, `LN1–LN6`, `BR01–BR08`, `NFR01–NFR06`).
 
 ---
 
@@ -13,7 +13,7 @@
 - [5. Tài khoản & Dữ liệu mẫu](#5-tài-khoản--dữ-liệu-mẫu)
 - [6. Tính năng theo vai trò](#6-tính-năng-theo-vai-trò)
 - [7. Kiến trúc đảm bảo nghiệp vụ & Validation](#7-kiến-trúc-đảm-bảo-nghiệp-vụ--validation)
-- [8. Lược đồ cơ sở dữ liệu (SQLite)](#8-lược-đồ-cơ-sở-dữ-liệu-sqlite)
+- [8. Lược đồ cơ sở dữ liệu (MongoDB)](#8-lược-đồ-cơ-sở-dữ-liệu-mongodb)
 - [9. Tuyến giao diện (Frontend Routes) & API Endpoints](#9-tuyến-giao-diện-frontend-routes--api-endpoints)
 - [10. Bộ kiểm thử tự động](#10-bộ-kiểm-thử-tự-động)
 
@@ -23,8 +23,9 @@
 
 | Thành phần | Công nghệ / Thư viện | Chi tiết |
 | --- | --- | --- |
-| **Runtime** | Node.js `>= 22.5` | Sử dụng module chuẩn `node:sqlite`, `node:crypto`, `node:test` (không cần native build bên thứ ba) |
-| **Backend API** | Express `^4.21.2` | REST API hợp nhất, phục vụ cả API `/api/*` và static build trong môi trường production |
+| **Runtime** | Node.js `>= 22.5` | Khuyến nghị Node.js `24.x` (chạy ESM native, đọc `--env-file-if-exists=.env` & `node:test`) |
+| **Cơ sở dữ liệu** | MongoDB (`mongodb ^7.10.0`) | MongoDB Atlas / Replica Set hỗ trợ transaction phân tán, partial unique index |
+| **Backend API** | Express `^4.21.2` | REST API hợp nhất, chạy local HTTP hoặc Vercel Serverless Function (`api/[...all].js`) |
 | **Xác thực & Bảo mật** | HMAC-SHA256 JWT + `crypto.scryptSync` | Tự ký/kiểm tra token hết hạn 7 ngày; băm mật khẩu salt ngẫu nhiên 16 byte + so sánh `timingSafeEqual` |
 | **Frontend** | React `^18.3.1`, React Router DOM `^6.28.0` | SPA phân quyền tuyến theo vai trò `SV` / `BTC` |
 | **UI & Styling** | Tailwind CSS `^4.0.9`, Lucide React `^0.468.0` | Giao diện responsive, sơ đồ ghế trực quan, badge trạng thái và đếm ngược |
@@ -36,17 +37,17 @@
 
 ```text
 WorkshopHub/
-├── data/
-│   └── workshop.db                  # File SQLite WAL (tự khởi tạo khi seed hoặc chạy server)
+├── api/
+│   └── [...all].js                  # Entrypoint Vercel Serverless Function cho toàn bộ /api/*
 ├── public/
 │   └── images/
 │       └── workshop-hero.jpg        # Ảnh minh họa trang đăng nhập
 ├── server/
 │   ├── app.js                       # Khai báo Express app, middleware & toàn bộ REST API endpoints
 │   ├── auth.js                      # Hash mật khẩu scrypt, tạo/verify JWT, requireAuth & requireRole
-│   ├── db.js                        # Schema SQLite (11 bảng, index, trigger BR01/BR08, migration & seed)
-│   ├── index.js                     # Entrypoint HTTP server (PORT 3005), khởi tạo DB & scheduler 10s
-│   ├── lock.js                      # SessionLockManager & runImmediateTransaction (BEGIN IMMEDIATE / SAVEPOINT)
+│   ├── db.js                        # Kết nối MongoDB Atlas, khởi tạo index, sequence counter & seed dữ liệu
+│   ├── index.js                     # Entrypoint HTTP server (PORT 3005), kết nối MongoDB & scheduler 10s
+│   ├── lock.js                      # SessionLockManager & MongoDB Transaction với khóa ghi theo session
 │   ├── scheduler.js                 # Job nền định kỳ mỗi 10s quét hết hạn lời mời & tự chốt vắng mặt
 │   ├── seed-cli.js                  # Script CLI khởi tạo / làm mới dữ liệu mẫu (`npm run seed`)
 │   └── services/
@@ -86,7 +87,7 @@ WorkshopHub/
 
 ### Yêu cầu tiên quyết
 
-- **Node.js `>= 22.5`** (khuyến nghị Node.js 22 LTS hoặc Node.js 24, tích hợp sẵn `node:sqlite`).
+- **Node.js `>= 22.5`** (khuyến nghị Node.js 24 LTS) và kết nối tới **MongoDB Atlas** (hoặc MongoDB Replica Set).
 
 ### Chạy môi trường phát triển (Development)
 
@@ -95,10 +96,13 @@ WorkshopHub/
 cd WorkshopHub
 npm install
 
-# 2. (Tuỳ chọn) Khởi tạo lại / làm mới dữ liệu mẫu vào data/workshop.db
+# 2. Tạo file .env (hoặc khai báo biến môi trường MONGODB_URI)
+# MONGODB_URI=mongodb+srv://<username>:<password>@<cluster>.mongodb.net/workshophub?retryWrites=true&w=majority
+
+# 3. (Tuỳ chọn) Khởi tạo lại / làm mới dữ liệu mẫu lên MongoDB
 npm run seed
 
-# 3. Khởi chạy đồng thời Backend API (cổng 3005) và Vite React (cổng 5175)
+# 4. Khởi chạy đồng thời Backend API (cổng 3005) và Vite React (cổng 5175)
 npm run dev
 ```
 
@@ -116,14 +120,14 @@ npm start
 
 ### Triển khai lên Vercel (SPA + Serverless Function)
 
-Dự án đã được cấu hình sẵn để deploy trên Vercel:
+Dự án đã được cấu hình sẵn để deploy trên Vercel với dữ liệu bền vững trên **MongoDB Atlas**:
 
 - [vercel.json](vercel.json): cấu hình `buildCommand` (`npm run build`), `outputDirectory` (`dist`) và rewrite mọi route frontend (`/login`, `/sv/...`, `/btc/...`) về `/index.html`, giữ nguyên đường dẫn `/api/*`.
-- [api/[...all].js](api/[...all].js): Serverless Function wrapper cho toàn bộ Express API `/api/*`.
-- `"engines": { "node": "24.x" }` trong [package.json](package.json) đảm bảo Vercel chạy Node 24 có sẵn `node:sqlite`.
-- Khi chạy trên môi trường `VERCEL`, DB SQLite tự động đặt tại `/tmp/workshop.db` (khởi tạo & nạp dữ liệu mẫu ở lần cold start).
-
-> **Lưu ý:** Trên Vercel Serverless, `/tmp/workshop.db` là lưu trữ tạm theo từng instance container (sẽ khởi tạo lại khi cold start hoặc khi scale nhiều container). Với nhu cầu lưu trữ bền vững lâu dài cho nhiều người dùng cùng lúc, nên triển khai lên máy chủ Node.js có ổ đĩa bền vững (Render, Railway, VPS) hoặc chuyển database sang Postgres/Turso.
+- [api/[...all].js](api/[...all].js): Serverless Function wrapper cho toàn bộ Express API `/api/*`, kết nối MongoDB Atlas và tự động seed dữ liệu mẫu nếu database còn trống.
+- `"engines": { "node": "24.x" }` trong [package.json](package.json) đảm bảo Vercel sử dụng Node 24 LTS.
+- **Lưu ý khi cấu hình Vercel & Atlas**:
+  1. Thêm biến môi trường `MONGODB_URI` (và `JWT_SECRET`, `MONGODB_DB_NAME`) trong **Vercel Project Settings → Environment Variables**.
+  2. Trong **MongoDB Atlas → Network Access**, thêm IP `0.0.0.0/0` để Vercel Serverless Functions (và máy local) kết nối được tới cluster.
 
 ### Tất cả npm scripts
 
@@ -147,7 +151,8 @@ Các biến môi trường đều có giá trị mặc định an toàn để ch
 | `PORT` | `3005` | Cổng lắng nghe của Express HTTP server |
 | `HOST` | `127.0.0.1` | Địa chỉ host lắng nghe của server |
 | `API_PORT` | `3005` | Cổng backend mà Vite dev proxy trỏ tới |
-| `DB_PATH` | `data/workshop.db` (hoặc `/tmp/workshop.db` trên Vercel) | Đường dẫn file SQLite |
+| `MONGODB_URI` | *(bắt buộc)* | Chuỗi kết nối MongoDB Atlas / Replica Set (`mongodb+srv://...`) |
+| `MONGODB_DB_NAME` | `workshophub` | Tên database sử dụng trên MongoDB |
 | `JWT_SECRET` | `workshophub-production-secret-key-2026` | Khóa bí mật ký và xác thực JWT HMAC-SHA256 |
 | `NODE_ENV` | *(trống)* | Đặt `production` (tự động qua `npm start`) để server phục vụ static `dist/` |
 
@@ -221,11 +226,11 @@ Khi database trống (hoặc chạy `npm run seed`), hệ thống tạo sẵn **
 ## 7. Kiến trúc đảm bảo nghiệp vụ & Validation
 
 1. **Chống tranh chấp ghế cuối (Concurrency Control — `F11`, `BR01`, `NFR01`)**:
-   - Lớp khóa tuần tự theo ca (`SessionLockManager` trong `server/lock.js`) kết hợp giao dịch `BEGIN IMMEDIATE` (hỗ trợ lồng qua `SAVEPOINT`) bảo đảm tuần tự hóa các thao tác ghi trong cùng một ca.
-   - Ràng buộc partial `UNIQUE` ở tầng DB:
-     - `uq_active_user_session` trên `(user_id, session_id)` ngăn 1 sinh viên có 2 đăng ký hiệu lực trong cùng 1 ca (`BR02`).
-     - `uq_session_seat_active` trên `(session_id, seat_no)` ngăn 2 người giữ cùng 1 ghế.
-   - SQLite Triggers (`trg_br01_insert_capacity`, `trg_br01_update_capacity`, `trg_br08_reduce_capacity`) chặn tuyệt đối mọi thao tác làm `số người giữ chỗ + khách mời > sức chứa` hoặc giảm sức chứa dưới số chỗ đang giữ.
+   - Lớp khóa tuần tự theo ca (`SessionLockManager` trong `server/lock.js`) kết hợp **MongoDB Multi-Document Transaction** (`session.withTransaction`) và ghi nguyên tử `_tx_seq` trên document ca tương ứng, bảo đảm tuần tự hóa thao tác ghi giữa nhiều instance serverless.
+   - Ràng buộc partial `UNIQUE` ở tầng MongoDB (`initSchema`):
+     - `idx_reg_active_user_session` trên `{ user_id, session_id }` ngăn 1 sinh viên có 2 đăng ký hiệu lực trong cùng 1 ca (`BR02`).
+     - `uq_session_seat_active` trên `{ session_id, seat_no }` ngăn 2 người giữ cùng 1 ghế.
+   - Kiểm tra chặt chẽ sức chứa khả dụng và ghế khách mời trong transaction trước mọi thao tác cấp ghế / giảm sức chứa (`BR01`, `BR08`).
 2. **Cơ chế quét tự động kép (`scheduler.js` + lazy sweep)**:
    - Job nền chạy mỗi `10 giây` đồng thời hàm `sweepAllAutomations` / `sweepSessionExpiredInvitesInTx` chạy ngay trước các thao tác đọc/ghi quan trọng để:
      - Đánh dấu `EXPIRED` các lời mời quá `invite_expires_at`, giải phóng ghế và tự động mời người tiếp theo trong hàng chờ.
@@ -247,11 +252,11 @@ Khi database trống (hoặc chạy `npm run seed`), hệ thống tạo sẵn **
 
 ---
 
-## 8. Lược đồ cơ sở dữ liệu (SQLite)
+## 8. Lược đồ cơ sở dữ liệu (MongoDB)
 
-Cơ sở dữ liệu nằm tại `WorkshopHub/data/workshop.db` (chế độ `WAL`, bật `foreign_keys = ON`) gồm **11 bảng**:
+Cơ sở dữ liệu MongoDB gồm **11 collection chính** (kèm collection `counters` quản lý ID số tự tăng tuần tự):
 
-| Bảng | Vai trò |
+| Collection | Vai trò |
 | --- | --- |
 | `users` | Tài khoản người dùng (`SV`, `BTC`), mật khẩu băm `scrypt`, MSSV (`student_code`) |
 | `session_types` | Danh mục tên ca gợi ý khi tạo/sửa ca (`active`) |
@@ -314,7 +319,7 @@ Chạy kiểm thử bằng lệnh:
 npm test
 ```
 
-File [tests/workshop.test.js](tests/workshop.test.js) gồm **11 kịch bản tích hợp** (sử dụng DB SQLite tạm biệt lập cho mỗi test và HTTP server thật):
+File [tests/workshop.test.js](tests/workshop.test.js) gồm **11 kịch bản tích hợp** (chạy trên MongoDB Replica Set cô lập qua `mongodb-memory-server` hoặc `TEST_MONGODB_URI` và HTTP server thật):
 
 1. `F01 & NFR03`: Phân quyền chặt chẽ phía server giữa `SV` và `BTC` (`403` khi gọi nhầm vai trò).
 2. `Spec §7 (1-4, 13)`: Ràng buộc sức chứa `>= 20`, thời lượng `>= 120` phút, speaker có chữ cái, `seat_rows * seat_cols >= capacity`, API danh mục.

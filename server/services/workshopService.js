@@ -1,10 +1,16 @@
-import { getDefaultGridCols } from '../db.js';
+import {
+  getDefaultGridCols,
+  getNextSeq,
+  stripMongoId,
+  stripMongoIds,
+} from '../db.js';
 import { runImmediateTransaction, withSessionTransaction } from '../lock.js';
 
 export const MIN_CAPACITY = 20;
 export const MAX_CAPACITY = 500;
 export const MIN_DURATION_MINUTES = 120;
 export const MAX_INVITE_WINDOW_MINUTES = 10080;
+
 const SPEAKER_LETTER_REGEX = /\p{L}/u;
 const SPEAKER_ALLOWED_REGEX = /^[\p{L}\s'.-]+$/u;
 const VOWEL_REGEX =
@@ -12,12 +18,27 @@ const VOWEL_REGEX =
 const REPEATED_CHAR_REGEX = /(.)\1{3,}/u;
 const EMAIL_REGEX = /^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/;
 
+const ACTIVE_OCCUPIED_STATUSES = ['CONFIRMED', 'INVITED', 'ATTENDED', 'NO_SHOW'];
+const ACTIVE_REG_STATUSES = ['CONFIRMED', 'INVITED', 'WAITLISTED', 'ATTENDED', 'NO_SHOW'];
+
 export class AppError extends Error {
   constructor(statusCode, code, message) {
     super(message);
     this.statusCode = statusCode;
     this.code = code;
   }
+}
+
+function txOpts(txSession) {
+  return txSession ? { session: txSession } : {};
+}
+
+function isDuplicateKeyError(err, indexHint = null) {
+  if (err?.code !== 11000) return false;
+  if (!indexHint) return true;
+  const msg = String(err?.message || '');
+  const keyFields = Object.keys(err?.keyPattern || {});
+  return msg.includes(indexHint) || keyFields.includes(indexHint);
 }
 
 function formatViDateTime(isoStr) {
@@ -42,18 +63,129 @@ function formatSeatCode(seatNo, gridCols) {
   return `${String.fromCharCode(65 + rowIdx)}${colIdx}`;
 }
 
-function notifyOrganizersInTx(db, { sessionId, registrationId = null, type, title, message, nowIso }) {
-  const btcUsers = db.prepare(`SELECT id FROM users WHERE role = 'BTC'`).all();
-  if (!btcUsers.length) return;
-  const stmt = db.prepare(
-    `INSERT INTO notifications (
-      user_id, session_id, registration_id, type, title, message, is_read, created_at
-    )
-    VALUES (?, ?, ?, ?, ?, ?, 0, ?)`
-  );
-  for (const btc of btcUsers) {
-    stmt.run(btc.id, sessionId, registrationId, type, title, message, nowIso);
+async function insertDoc(db, collName, payload, txSession = null) {
+  const id = await getNextSeq(db, collName, txSession);
+  const doc = { id, ...payload };
+  await db.collection(collName).insertOne(doc, txOpts(txSession));
+  return stripMongoId(doc);
+}
+
+async function insertHistoryInTx(
+  db,
+  txSession,
+  {
+    registration_id,
+    session_id,
+    user_id,
+    old_status,
+    new_status,
+    actor_id = null,
+    actor_type,
+    reason,
+    created_at,
   }
+) {
+  return insertDoc(
+    db,
+    'registration_history',
+    {
+      registration_id,
+      session_id,
+      user_id,
+      old_status,
+      new_status,
+      actor_id,
+      actor_type,
+      reason,
+      created_at,
+    },
+    txSession
+  );
+}
+
+async function insertNotificationInTx(
+  db,
+  txSession,
+  { user_id, session_id, registration_id = null, type, title, message, is_read = 0, created_at }
+) {
+  return insertDoc(
+    db,
+    'notifications',
+    {
+      user_id,
+      session_id,
+      registration_id,
+      type,
+      title,
+      message,
+      is_read,
+      created_at,
+    },
+    txSession
+  );
+}
+
+async function notifyOrganizersInTx(
+  db,
+  txSession,
+  { sessionId, registrationId = null, type, title, message, nowIso }
+) {
+  const btcUsers = await db
+    .collection('users')
+    .find({ role: 'BTC' }, { projection: { id: 1 }, ...txOpts(txSession) })
+    .toArray();
+  for (const btc of btcUsers) {
+    await insertNotificationInTx(db, txSession, {
+      user_id: btc.id,
+      session_id: sessionId,
+      registration_id: registrationId,
+      type,
+      title,
+      message,
+      is_read: 0,
+      created_at: nowIso,
+    });
+  }
+}
+
+async function getSessionWithWorkshopInTx(db, sessionId, txSession = null) {
+  const session = await db
+    .collection('sessions')
+    .findOne({ id: Number(sessionId) }, txOpts(txSession));
+  if (!session) return null;
+  const workshop = await db
+    .collection('workshops')
+    .findOne({ id: session.workshop_id }, txOpts(txSession));
+  return {
+    ...stripMongoId(session),
+    workshop_title: workshop?.title || '',
+    workshop_status: workshop?.status || 'PUBLISHED',
+    workshop_speaker: workshop?.speaker || '',
+    workshop_description: workshop?.description || '',
+  };
+}
+
+function summarizeSessionRegistrations(regs) {
+  const counts = {
+    total_registrations: regs.length,
+    confirmed_count: 0,
+    invited_count: 0,
+    waitlisted_count: 0,
+    attended_count: 0,
+    no_show_count: 0,
+    cancelled_count: 0,
+    expired_count: 0,
+  };
+  for (const r of regs) {
+    if (r.status === 'CONFIRMED') counts.confirmed_count += 1;
+    else if (r.status === 'INVITED') counts.invited_count += 1;
+    else if (r.status === 'WAITLISTED') counts.waitlisted_count += 1;
+    else if (r.status === 'ATTENDED') counts.attended_count += 1;
+    else if (r.status === 'NO_SHOW') counts.no_show_count += 1;
+    else if (r.status === 'CANCELLED') counts.cancelled_count += 1;
+    else if (r.status === 'EXPIRED') counts.expired_count += 1;
+  }
+  return counts;
 }
 
 function parseValidTimestamp(value, label) {
@@ -65,18 +197,18 @@ function parseValidTimestamp(value, label) {
     throw new AppError(
       400,
       'INVALID_DATE',
-      `Định dạng thời gian của "${label}" không hợp lệ.`
+      `Định dạng thời gian cho "${label}" không đúng chuẩn ISO.`
     );
   }
   return ms;
 }
 
 export function intervalsOverlap(aStart, aEnd, bStart, bEnd) {
-  const aS = new Date(aStart).getTime();
-  const aE = new Date(aEnd).getTime();
-  const bS = new Date(bStart).getTime();
-  const bE = new Date(bEnd).getTime();
-  return aS < bE && bS < aE;
+  const s1 = new Date(aStart).getTime();
+  const e1 = new Date(aEnd).getTime();
+  const s2 = new Date(bStart).getTime();
+  const e2 = new Date(bEnd).getTime();
+  return s1 < e2 && s2 < e1;
 }
 
 function hasMeaningfulWords(text, minWords = 2) {
@@ -103,7 +235,7 @@ export function assertValidSpeaker(speaker) {
     throw new AppError(
       400,
       'INVALID_SPEAKER',
-      'Người trình bày phải gồm ít nhất 2 từ có nghĩa (4–120 ký tự chữ cái hợp lệ).'
+      'Người trình bày phải gồm ít nhất 2 từ chữ cái hợp lệ (VD: TS. Nguyễn An).'
     );
   }
   return clean;
@@ -124,7 +256,7 @@ function assertValidWorkshopTitle(title) {
     throw new AppError(
       400,
       'INVALID_TITLE',
-      'Tên workshop phải gồm ít nhất 2 từ có nghĩa (5–200 ký tự).'
+      'Tên workshop phải gồm ít nhất 2 từ có nghĩa (từ 5–200 ký tự).'
     );
   }
   return clean;
@@ -151,12 +283,16 @@ function assertValidWorkshopDescription(description) {
   return clean;
 }
 
-export function resolveSessionLookupFields(db, payload = {}, existingSession = null) {
+export async function resolveSessionLookupFields(db, payload = {}, existingSession = null) {
   let resolvedLabel = existingSession ? existingSession.label : null;
-  if (payload.session_type_id !== undefined && payload.session_type_id !== null && payload.session_type_id !== '') {
-    const typeRow = db
-      .prepare('SELECT id, name, active FROM session_types WHERE id = ?')
-      .get(Number(payload.session_type_id));
+  if (
+    payload.session_type_id !== undefined &&
+    payload.session_type_id !== null &&
+    payload.session_type_id !== ''
+  ) {
+    const typeRow = await db
+      .collection('session_types')
+      .findOne({ id: Number(payload.session_type_id) });
     if (!typeRow || typeRow.active !== 1) {
       throw new AppError(
         400,
@@ -173,9 +309,9 @@ export function resolveSessionLookupFields(db, payload = {}, existingSession = n
     if (existingSession && trimmed === existingSession.label) {
       resolvedLabel = trimmed;
     } else {
-      const typeRow = db
-        .prepare('SELECT id, name FROM session_types WHERE name = ? AND active = 1')
-        .get(trimmed);
+      const typeRow = await db
+        .collection('session_types')
+        .findOne({ name: trimmed, active: 1 });
       if (!typeRow) {
         throw new AppError(
           400,
@@ -191,10 +327,14 @@ export function resolveSessionLookupFields(db, payload = {}, existingSession = n
   }
 
   let resolvedLocation = existingSession ? existingSession.location : null;
-  if (payload.location_id !== undefined && payload.location_id !== null && payload.location_id !== '') {
-    const locRow = db
-      .prepare('SELECT id, name, active FROM locations WHERE id = ?')
-      .get(Number(payload.location_id));
+  if (
+    payload.location_id !== undefined &&
+    payload.location_id !== null &&
+    payload.location_id !== ''
+  ) {
+    const locRow = await db
+      .collection('locations')
+      .findOne({ id: Number(payload.location_id) });
     if (!locRow || locRow.active !== 1) {
       throw new AppError(
         400,
@@ -215,9 +355,9 @@ export function resolveSessionLookupFields(db, payload = {}, existingSession = n
     if (existingSession && trimmed === existingSession.location) {
       resolvedLocation = trimmed;
     } else {
-      const locRow = db
-        .prepare('SELECT id, name FROM locations WHERE name = ? AND active = 1')
-        .get(trimmed);
+      const locRow = await db
+        .collection('locations')
+        .findOne({ name: trimmed, active: 1 });
       if (!locRow) {
         throw new AppError(
           400,
@@ -314,13 +454,8 @@ export function validateSessionFields({
   const closeMs = parseValidTimestamp(reg_close_at, 'Giờ đóng đăng ký');
 
   if (endMs <= startMs) {
-    throw new AppError(
-      400,
-      'END_BEFORE_START',
-      'Giờ kết thúc phải sau giờ bắt đầu ca.'
-    );
+    throw new AppError(400, 'END_BEFORE_START', 'Giờ kết thúc phải sau giờ bắt đầu ca.');
   }
-
   if (endMs - startMs < MIN_DURATION_MINUTES * 60 * 1000) {
     throw new AppError(
       400,
@@ -328,7 +463,6 @@ export function validateSessionFields({
       `Thời lượng ca workshop phải tối thiểu ${MIN_DURATION_MINUTES} phút.`
     );
   }
-
   if (closeMs > startMs) {
     throw new AppError(
       400,
@@ -336,7 +470,6 @@ export function validateSessionFields({
       'Thời điểm đóng đăng ký không được sau giờ bắt đầu ca.'
     );
   }
-
   if (openMs >= closeMs) {
     throw new AppError(
       400,
@@ -359,69 +492,71 @@ export function validateSessionFields({
   };
 }
 
-function getGuestSeatSetInTx(db, sessionId) {
-  const rows = db
-    .prepare('SELECT seat_no FROM guest_seats WHERE session_id = ?')
-    .all(sessionId);
+async function getGuestSeatSetInTx(db, sessionId, txSession = null) {
+  const rows = await db
+    .collection('guest_seats')
+    .find({ session_id: Number(sessionId) }, { projection: { seat_no: 1 }, ...txOpts(txSession) })
+    .toArray();
   return new Set(rows.map((r) => r.seat_no));
 }
 
-function resequenceWaitlistInTx(db, sessionId, nowIso) {
-  const waitlisted = db
-    .prepare(
-      `SELECT id, waitlist_no
-       FROM registrations
-       WHERE session_id = ? AND status = 'WAITLISTED'
-       ORDER BY created_at ASC, id ASC`
+async function resequenceWaitlistInTx(db, sessionId, nowIso, txSession = null) {
+  const waiting = await db
+    .collection('registrations')
+    .find(
+      { session_id: Number(sessionId), status: 'WAITLISTED' },
+      { projection: { id: 1, waitlist_no: 1 }, ...txOpts(txSession) }
     )
-    .all(sessionId);
+    .sort({ created_at: 1, id: 1 })
+    .toArray();
 
-  const updateStmt = db.prepare(
-    `UPDATE registrations SET waitlist_no = ?, updated_at = ? WHERE id = ?`
-  );
-
-  waitlisted.forEach((row, index) => {
-    const expectedNo = index + 1;
-    if (row.waitlist_no !== expectedNo) {
-      updateStmt.run(expectedNo, nowIso, row.id);
+  for (let idx = 0; idx < waiting.length; idx += 1) {
+    const targetNo = idx + 1;
+    if (waiting[idx].waitlist_no !== targetNo) {
+      await db
+        .collection('registrations')
+        .updateOne(
+          { id: waiting[idx].id },
+          { $set: { waitlist_no: targetNo, updated_at: nowIso } },
+          txOpts(txSession)
+        );
     }
-  });
+  }
 }
 
 function computeInviteDeadline(session, nowDate) {
   const nowMs = nowDate.getTime();
+  const windowMs = (session.invite_window_minutes || 1440) * 60 * 1000;
   const closeMs = new Date(session.reg_close_at).getTime();
   const startMs = new Date(session.start_at).getTime();
-  const hardCutoffMs = Math.min(closeMs, startMs);
+  const cutoffMs = Math.min(closeMs, startMs);
 
-  if (hardCutoffMs <= nowMs) {
-    return null;
-  }
-
-  const windowMs = (session.invite_window_minutes || 1440) * 60 * 1000;
-  const expiresMs = Math.min(nowMs + windowMs, hardCutoffMs);
-  return new Date(expiresMs).toISOString();
+  if (nowMs >= cutoffMs) return null;
+  return new Date(Math.min(nowMs + windowMs, cutoffMs)).toISOString();
 }
 
-function getNextAvailableSeatNoInTx(
+async function getNextAvailableSeatNoInTx(
   db,
   sessionId,
   capacity,
   preferredSeatNo = null,
-  guestSet = null
+  guestSet = null,
+  txSession = null
 ) {
-  const usedRows = db
-    .prepare(
-      `SELECT seat_no
-       FROM registrations
-       WHERE session_id = ?
-         AND status IN ('CONFIRMED', 'INVITED', 'ATTENDED', 'NO_SHOW')
-         AND seat_no IS NOT NULL`
+  const usedRows = await db
+    .collection('registrations')
+    .find(
+      {
+        session_id: Number(sessionId),
+        status: { $in: ACTIVE_OCCUPIED_STATUSES },
+        seat_no: { $ne: null },
+      },
+      { projection: { seat_no: 1 }, ...txOpts(txSession) }
     )
-    .all(sessionId);
+    .toArray();
 
   const used = new Set(usedRows.map((r) => r.seat_no));
-  const guests = guestSet || getGuestSeatSetInTx(db, sessionId);
+  const guests = guestSet || (await getGuestSeatSetInTx(db, sessionId, txSession));
 
   const pref = Number(preferredSeatNo);
   if (
@@ -442,17 +577,22 @@ function getNextAvailableSeatNoInTx(
   return null;
 }
 
-function compactSeatsAfterCapacityChangeInTx(db, sessionId, newCapacity, nowIso) {
-  const guestSet = getGuestSeatSetInTx(db, sessionId);
-  const holders = db
-    .prepare(
-      `SELECT id, seat_no
-       FROM registrations
-       WHERE session_id = ?
-         AND status IN ('CONFIRMED', 'INVITED', 'ATTENDED', 'NO_SHOW')
-       ORDER BY created_at ASC, id ASC`
+async function compactSeatsAfterCapacityChangeInTx(
+  db,
+  sessionId,
+  newCapacity,
+  nowIso,
+  txSession = null
+) {
+  const guestSet = await getGuestSeatSetInTx(db, sessionId, txSession);
+  const holders = await db
+    .collection('registrations')
+    .find(
+      { session_id: Number(sessionId), status: { $in: ACTIVE_OCCUPIED_STATUSES } },
+      { projection: { id: 1, seat_no: 1 }, ...txOpts(txSession) }
     )
-    .all(sessionId);
+    .sort({ created_at: 1, id: 1 })
+    .toArray();
 
   const usedValid = new Set(guestSet);
   const needReassign = [];
@@ -472,116 +612,115 @@ function compactSeatsAfterCapacityChangeInTx(db, sessionId, newCapacity, nowIso)
 
   if (needReassign.length === 0) return;
 
-  // Clear seat_no first for rows that need reassignment to avoid unique index collision
-  const clearStmt = db.prepare(`UPDATE registrations SET seat_no = NULL WHERE id = ?`);
-  for (const h of needReassign) {
-    clearStmt.run(h.id);
-  }
+  await db
+    .collection('registrations')
+    .updateMany(
+      { id: { $in: needReassign.map((h) => h.id) } },
+      { $set: { seat_no: null } },
+      txOpts(txSession)
+    );
 
-  const updateStmt = db.prepare(
-    `UPDATE registrations SET seat_no = ?, updated_at = ? WHERE id = ?`
-  );
   let nextSeat = 1;
   for (const h of needReassign) {
     while (usedValid.has(nextSeat)) nextSeat += 1;
-    updateStmt.run(nextSeat, nowIso, h.id);
+    await db
+      .collection('registrations')
+      .updateOne(
+        { id: h.id },
+        { $set: { seat_no: nextSeat, updated_at: nowIso } },
+        txOpts(txSession)
+      );
     usedValid.add(nextSeat);
   }
 }
 
-export function promoteWaitlistInTx(db, sessionId, nowDate = new Date()) {
+export async function promoteWaitlistInTx(
+  db,
+  sessionId,
+  nowDate = new Date(),
+  txSession = null
+) {
   const nowIso = nowDate.toISOString();
-  const session = db
-    .prepare(
-      `SELECT s.*, w.title as workshop_title, w.status as workshop_status
-       FROM sessions s
-       JOIN workshops w ON w.id = s.workshop_id
-       WHERE s.id = ?`
-    )
-    .get(sessionId);
+  const session = await getSessionWithWorkshopInTx(db, sessionId, txSession);
 
   if (!session || session.workshop_status !== 'PUBLISHED') return [];
 
   const deadlineIso = computeInviteDeadline(session, nowDate);
   if (!deadlineIso) {
-    resequenceWaitlistInTx(db, sessionId, nowIso);
+    await resequenceWaitlistInTx(db, sessionId, nowIso, txSession);
     return [];
   }
 
-  const guestSet = getGuestSeatSetInTx(db, sessionId);
-  const occupiedCount = db
-    .prepare(
-      `SELECT COUNT(*) as cnt
-       FROM registrations
-       WHERE session_id = ?
-         AND status IN ('CONFIRMED', 'INVITED', 'ATTENDED', 'NO_SHOW')`
-    )
-    .get(sessionId).cnt;
+  const guestSet = await getGuestSeatSetInTx(db, sessionId, txSession);
+  const occupiedCount = await db
+    .collection('registrations')
+    .countDocuments(
+      { session_id: Number(sessionId), status: { $in: ACTIVE_OCCUPIED_STATUSES } },
+      txOpts(txSession)
+    );
 
   const availableSlots = session.capacity - guestSet.size - occupiedCount;
   if (availableSlots <= 0) {
-    resequenceWaitlistInTx(db, sessionId, nowIso);
+    await resequenceWaitlistInTx(db, sessionId, nowIso, txSession);
     return [];
   }
 
-  const candidates = db
-    .prepare(
-      `SELECT id, user_id, waitlist_no
-       FROM registrations
-       WHERE session_id = ? AND status = 'WAITLISTED'
-       ORDER BY created_at ASC, id ASC
-       LIMIT ?`
+  const candidates = await db
+    .collection('registrations')
+    .find(
+      { session_id: Number(sessionId), status: 'WAITLISTED' },
+      { projection: { id: 1, user_id: 1, waitlist_no: 1 }, ...txOpts(txSession) }
     )
-    .all(sessionId, availableSlots);
+    .sort({ created_at: 1, id: 1 })
+    .limit(availableSlots)
+    .toArray();
 
-  if (candidates.length === 0) {
-    return [];
-  }
-
-  const updateInviteStmt = db.prepare(`
-    UPDATE registrations
-    SET status = 'INVITED',
-        waitlist_no = NULL,
-        seat_no = ?,
-        invited_at = ?,
-        invite_expires_at = ?,
-        updated_at = ?
-    WHERE id = ?
-  `);
-
-  const insertHistoryStmt = db.prepare(`
-    INSERT INTO registration_history (
-      registration_id, session_id, user_id, old_status, new_status, actor_id, actor_type, reason, created_at
-    )
-    VALUES (?, ?, ?, 'WAITLISTED', 'INVITED', NULL, 'SYSTEM', ?, ?)
-  `);
-
-  const insertNotifStmt = db.prepare(`
-    INSERT INTO notifications (
-      user_id, session_id, registration_id, type, title, message, is_read, created_at
-    )
-    VALUES (?, ?, ?, 'WAITLIST_INVITED', ?, ?, 0, ?)
-  `);
+  if (candidates.length === 0) return [];
 
   const promoted = [];
   for (const cand of candidates) {
-    const seatNo = getNextAvailableSeatNoInTx(db, sessionId, session.capacity, null, guestSet);
-    updateInviteStmt.run(seatNo, nowIso, deadlineIso, nowIso, cand.id);
-    insertHistoryStmt.run(
-      cand.id,
+    const seatNo = await getNextAvailableSeatNoInTx(
+      db,
       sessionId,
-      cand.user_id,
-      `Mời nhận chỗ từ vị trí chờ #${cand.waitlist_no ?? '?'} (hạn xác nhận: ${formatViDateTime(deadlineIso)})`,
-      nowIso
+      session.capacity,
+      null,
+      guestSet,
+      txSession
     );
-    insertNotifStmt.run(
-      cand.user_id,
-      sessionId,
-      cand.id,
-      'Lời mời xác nhận chỗ tham dự',
-      `Ca "${session.label}" (${session.workshop_title}) vừa có chỗ trống dành cho bạn. Vui lòng chọn ghế và xác nhận trước ${formatViDateTime(deadlineIso)}.`,
-      nowIso
+    await db.collection('registrations').updateOne(
+      { id: cand.id },
+      {
+        $set: {
+          status: 'INVITED',
+          waitlist_no: null,
+          seat_no: seatNo,
+          invited_at: nowIso,
+          invite_expires_at: deadlineIso,
+          updated_at: nowIso,
+        },
+      },
+      txOpts(txSession)
     );
+    await insertHistoryInTx(db, txSession, {
+      registration_id: cand.id,
+      session_id: Number(sessionId),
+      user_id: cand.user_id,
+      old_status: 'WAITLISTED',
+      new_status: 'INVITED',
+      actor_id: null,
+      actor_type: 'SYSTEM',
+      reason: `Mời nhận chỗ từ vị trí chờ #${cand.waitlist_no ?? '?'} (hạn xác nhận: ${formatViDateTime(deadlineIso)})`,
+      created_at: nowIso,
+    });
+    await insertNotificationInTx(db, txSession, {
+      user_id: cand.user_id,
+      session_id: Number(sessionId),
+      registration_id: cand.id,
+      type: 'WAITLIST_INVITED',
+      title: 'Lời mời xác nhận chỗ tham dự',
+      message: `Ca "${session.label}" (${session.workshop_title}) vừa có chỗ trống dành cho bạn. Vui lòng chọn ghế và xác nhận trước ${formatViDateTime(deadlineIso)}.`,
+      created_at: nowIso,
+    });
     promoted.push({
       id: cand.id,
       user_id: cand.user_id,
@@ -590,127 +729,136 @@ export function promoteWaitlistInTx(db, sessionId, nowDate = new Date()) {
     });
   }
 
-  resequenceWaitlistInTx(db, sessionId, nowIso);
+  await resequenceWaitlistInTx(db, sessionId, nowIso, txSession);
   return promoted;
 }
 
-export function sweepSessionExpiredInvitesInTx(db, sessionId, nowDate = new Date()) {
+export async function sweepSessionExpiredInvitesInTx(
+  db,
+  sessionId,
+  nowDate = new Date(),
+  txSession = null
+) {
   const nowIso = nowDate.toISOString();
-  const session = db
-    .prepare(
-      `SELECT s.*, w.title as workshop_title
-       FROM sessions s
-       JOIN workshops w ON w.id = s.workshop_id
-       WHERE s.id = ?`
-    )
-    .get(sessionId);
-
+  const session = await getSessionWithWorkshopInTx(db, sessionId, txSession);
   if (!session) return { expired: [], promoted: [] };
 
-  const expiredRows = db
-    .prepare(
-      `SELECT id, user_id, invite_expires_at
-       FROM registrations
-       WHERE session_id = ?
-         AND status = 'INVITED'
-         AND invite_expires_at <= ?
-       ORDER BY invite_expires_at ASC, id ASC`
+  const expiredRows = await db
+    .collection('registrations')
+    .find(
+      {
+        session_id: Number(sessionId),
+        status: 'INVITED',
+        invite_expires_at: { $lte: nowIso },
+      },
+      { projection: { id: 1, user_id: 1, invite_expires_at: 1 }, ...txOpts(txSession) }
     )
-    .all(sessionId, nowIso);
+    .sort({ invite_expires_at: 1, id: 1 })
+    .toArray();
 
   if (expiredRows.length === 0) {
     return { expired: [], promoted: [] };
   }
 
-  const markExpiredStmt = db.prepare(`
-    UPDATE registrations
-    SET status = 'EXPIRED',
-        seat_no = NULL,
-        invite_expires_at = NULL,
-        updated_at = ?
-    WHERE id = ?
-  `);
-
-  const insertHistoryStmt = db.prepare(`
-    INSERT INTO registration_history (
-      registration_id, session_id, user_id, old_status, new_status, actor_id, actor_type, reason, created_at
-    )
-    VALUES (?, ?, ?, 'INVITED', 'EXPIRED', NULL, 'SYSTEM', ?, ?)
-  `);
-
-  const insertNotifStmt = db.prepare(`
-    INSERT INTO notifications (
-      user_id, session_id, registration_id, type, title, message, is_read, created_at
-    )
-    VALUES (?, ?, ?, 'INVITE_EXPIRED', ?, ?, 0, ?)
-  `);
-
-  const markEmailExpiredStmt = db.prepare(`
-    UPDATE email_invitations
-    SET status = 'EXPIRED'
-    WHERE registration_id = ? AND status = 'SENT'
-  `);
-
   for (const row of expiredRows) {
-    markExpiredStmt.run(nowIso, row.id);
-    markEmailExpiredStmt.run(row.id);
-    insertHistoryStmt.run(
-      row.id,
-      sessionId,
-      row.user_id,
-      `Hết hạn xác nhận lời mời (${formatViDateTime(row.invite_expires_at)})`,
-      nowIso
+    await db.collection('registrations').updateOne(
+      { id: row.id },
+      {
+        $set: {
+          status: 'EXPIRED',
+          seat_no: null,
+          invite_expires_at: null,
+          updated_at: nowIso,
+        },
+      },
+      txOpts(txSession)
     );
-    insertNotifStmt.run(
-      row.user_id,
-      sessionId,
-      row.id,
-      'Lời mời xác nhận chỗ đã hết hạn',
-      `Thời hạn xác nhận cho ca "${session.label}" (${session.workshop_title}) đã kết thúc. Chỗ trống đã được chuyển cho người chờ tiếp theo.`,
-      nowIso
-    );
+    await db
+      .collection('email_invitations')
+      .updateMany(
+        { registration_id: row.id, status: 'SENT' },
+        { $set: { status: 'EXPIRED' } },
+        txOpts(txSession)
+      );
+    await insertHistoryInTx(db, txSession, {
+      registration_id: row.id,
+      session_id: Number(sessionId),
+      user_id: row.user_id,
+      old_status: 'INVITED',
+      new_status: 'EXPIRED',
+      actor_id: null,
+      actor_type: 'SYSTEM',
+      reason: `Hết hạn xác nhận lời mời (${formatViDateTime(row.invite_expires_at)})`,
+      created_at: nowIso,
+    });
+    await insertNotificationInTx(db, txSession, {
+      user_id: row.user_id,
+      session_id: Number(sessionId),
+      registration_id: row.id,
+      type: 'INVITE_EXPIRED',
+      title: 'Lời mời xác nhận chỗ đã hết hạn',
+      message: `Thời hạn xác nhận cho ca "${session.label}" (${session.workshop_title}) đã kết thúc. Chỗ trống đã được chuyển cho người chờ tiếp theo.`,
+      created_at: nowIso,
+    });
   }
 
-  const promoted = promoteWaitlistInTx(db, sessionId, nowDate);
+  const promoted = await promoteWaitlistInTx(db, sessionId, nowDate, txSession);
   return { expired: expiredRows, promoted };
 }
 
-export function sweepSessionEndedAttendanceInTx(db, sessionId, nowDate = new Date()) {
+export async function sweepSessionEndedAttendanceInTx(
+  db,
+  sessionId,
+  nowDate = new Date(),
+  txSession = null
+) {
   const nowIso = nowDate.toISOString();
-  const session = db.prepare('SELECT * FROM sessions WHERE id = ?').get(sessionId);
+  const session = await db
+    .collection('sessions')
+    .findOne({ id: Number(sessionId) }, txOpts(txSession));
   if (!session) return 0;
 
   if (new Date(session.end_at).getTime() > nowDate.getTime()) {
     return 0;
   }
 
-  const remainingConfirmed = db
-    .prepare(
-      `SELECT id, user_id
-       FROM registrations
-       WHERE session_id = ? AND status = 'CONFIRMED'`
+  const remainingConfirmed = await db
+    .collection('registrations')
+    .find(
+      { session_id: Number(sessionId), status: 'CONFIRMED' },
+      { projection: { id: 1, user_id: 1 }, ...txOpts(txSession) }
     )
-    .all(sessionId);
-
-  const markNoShowStmt = db.prepare(
-    `UPDATE registrations SET status = 'NO_SHOW', updated_at = ? WHERE id = ?`
-  );
-  const historyStmt = db.prepare(`
-    INSERT INTO registration_history (
-      registration_id, session_id, user_id, old_status, new_status, actor_id, actor_type, reason, created_at
-    )
-    VALUES (?, ?, ?, 'CONFIRMED', 'NO_SHOW', NULL, 'SYSTEM', 'Vắng mặt khi kết thúc ca', ?)
-  `);
+    .toArray();
 
   for (const row of remainingConfirmed) {
-    markNoShowStmt.run(nowIso, row.id);
-    historyStmt.run(row.id, sessionId, row.user_id, nowIso);
+    await db
+      .collection('registrations')
+      .updateOne(
+        { id: row.id },
+        { $set: { status: 'NO_SHOW', updated_at: nowIso } },
+        txOpts(txSession)
+      );
+    await insertHistoryInTx(db, txSession, {
+      registration_id: row.id,
+      session_id: Number(sessionId),
+      user_id: row.user_id,
+      old_status: 'CONFIRMED',
+      new_status: 'NO_SHOW',
+      actor_id: null,
+      actor_type: 'SYSTEM',
+      reason: 'Vắng mặt khi kết thúc ca',
+      created_at: nowIso,
+    });
   }
 
   if (session.attendance_finalized === 0) {
-    db.prepare(
-      `UPDATE sessions SET attendance_finalized = 1, updated_at = ? WHERE id = ?`
-    ).run(nowIso, sessionId);
+    await db
+      .collection('sessions')
+      .updateOne(
+        { id: Number(sessionId) },
+        { $set: { attendance_finalized: 1, updated_at: nowIso } },
+        txOpts(txSession)
+      );
   }
 
   return remainingConfirmed.length;
@@ -719,23 +867,16 @@ export function sweepSessionEndedAttendanceInTx(db, sessionId, nowDate = new Dat
 export async function sweepAllAutomations(db, nowDate = new Date()) {
   const nowIso = nowDate.toISOString();
 
-  const dueInviteSessions = db
-    .prepare(
-      `SELECT DISTINCT session_id
-       FROM registrations
-       WHERE status = 'INVITED' AND invite_expires_at <= ?`
-    )
-    .all(nowIso)
-    .map((r) => r.session_id);
+  const dueInviteSessions = await db
+    .collection('registrations')
+    .distinct('session_id', { status: 'INVITED', invite_expires_at: { $lte: nowIso } });
 
-  const endedUnfinalizedSessions = db
-    .prepare(
-      `SELECT id
-       FROM sessions
-       WHERE end_at <= ? AND attendance_finalized = 0`
-    )
-    .all(nowIso)
-    .map((r) => r.id);
+  const endedUnfinalizedSessions = (
+    await db
+      .collection('sessions')
+      .find({ end_at: { $lte: nowIso }, attendance_finalized: 0 }, { projection: { id: 1 } })
+      .toArray()
+  ).map((s) => s.id);
 
   const sessionIds = [...new Set([...dueInviteSessions, ...endedUnfinalizedSessions])];
 
@@ -744,9 +885,19 @@ export async function sweepAllAutomations(db, nowDate = new Date()) {
   let totalNoShow = 0;
 
   for (const sessionId of sessionIds) {
-    await withSessionTransaction(db, sessionId, () => {
-      const { expired, promoted } = sweepSessionExpiredInvitesInTx(db, sessionId, nowDate);
-      const noShowCount = sweepSessionEndedAttendanceInTx(db, sessionId, nowDate);
+    await withSessionTransaction(db, sessionId, async (txSession) => {
+      const { expired, promoted } = await sweepSessionExpiredInvitesInTx(
+        db,
+        sessionId,
+        nowDate,
+        txSession
+      );
+      const noShowCount = await sweepSessionEndedAttendanceInTx(
+        db,
+        sessionId,
+        nowDate,
+        txSession
+      );
       totalExpired += expired.length;
       totalPromoted += promoted.length;
       totalNoShow += noShowCount;
@@ -805,7 +956,7 @@ export function enrichSessionMetrics(session, nowDate = new Date()) {
     nowDate.getTime() < new Date(session.reg_open_at).getTime();
 
   return {
-    ...session,
+    ...stripMongoId(session),
     confirmed_count: confirmedCount,
     invited_count: invitedCount,
     attended_count: attendedCount,
@@ -831,131 +982,117 @@ export async function listWorkshopsWithSessions(
 ) {
   await sweepAllAutomations(db, now);
 
-  const workshopFilter = userId ? `WHERE w.status != 'DRAFT'` : '';
-  const workshops = db
-    .prepare(
-      `SELECT w.*, u.full_name as creator_name
-       FROM workshops w
-       JOIN users u ON u.id = w.created_by
-       ${workshopFilter}
-       ORDER BY w.created_at DESC, w.id DESC`
-    )
-    .all();
+  const workshopQuery = userId ? { status: { $ne: 'DRAFT' } } : {};
+  const workshopsRaw = await db
+    .collection('workshops')
+    .find(workshopQuery)
+    .sort({ created_at: -1, id: -1 })
+    .toArray();
 
-  const sessions = db
-    .prepare(
-      `SELECT
-         s.*,
-         w.status as workshop_status,
-         (SELECT COUNT(*) FROM guest_seats gs WHERE gs.session_id = s.id) as guest_count,
-         SUM(CASE WHEN r.status = 'CONFIRMED' THEN 1 ELSE 0 END) as confirmed_count,
-         SUM(CASE WHEN r.status = 'INVITED' THEN 1 ELSE 0 END) as invited_count,
-         SUM(CASE WHEN r.status = 'ATTENDED' THEN 1 ELSE 0 END) as attended_count,
-         SUM(CASE WHEN r.status = 'NO_SHOW' THEN 1 ELSE 0 END) as no_show_count,
-         SUM(CASE WHEN r.status = 'WAITLISTED' THEN 1 ELSE 0 END) as waitlisted_count,
-         SUM(CASE WHEN r.status = 'CANCELLED' THEN 1 ELSE 0 END) as cancelled_count,
-         SUM(CASE WHEN r.status = 'EXPIRED' THEN 1 ELSE 0 END) as expired_count
-       FROM sessions s
-       JOIN workshops w ON w.id = s.workshop_id
-       LEFT JOIN registrations r ON r.session_id = s.id
-       GROUP BY s.id
-       ORDER BY s.start_at ASC, s.id ASC`
+  const creatorIds = [...new Set(workshopsRaw.map((w) => w.created_by))];
+  const usersRows =
+    creatorIds.length > 0
+      ? await db
+          .collection('users')
+          .find({ id: { $in: creatorIds } }, { projection: { id: 1, full_name: 1 } })
+          .toArray()
+      : [];
+  const creatorMap = new Map(usersRows.map((u) => [u.id, u.full_name]));
+
+  const workshopMap = new Map(workshopsRaw.map((w) => [w.id, w]));
+
+  const sessionsRaw = await db
+    .collection('sessions')
+    .find({})
+    .sort({ start_at: 1, id: 1 })
+    .toArray();
+
+  const allRegs = await db
+    .collection('registrations')
+    .find(
+      {},
+      { projection: { id: 1, session_id: 1, user_id: 1, status: 1, seat_no: 1, waitlist_no: 1, invite_expires_at: 1, invited_at: 1, confirmed_at: 1, attended_at: 1, cancelled_at: 1, created_at: 1, updated_at: 1 } }
     )
-    .all();
+    .toArray();
+
+  const regsBySession = new Map();
+  for (const r of allRegs) {
+    if (!regsBySession.has(r.session_id)) regsBySession.set(r.session_id, []);
+    regsBySession.get(r.session_id).push(r);
+  }
+
+  const allGuestRows = await db
+    .collection('guest_seats')
+    .find({}, { projection: { _id: 0, session_id: 1, seat_no: 1, guest_name: 1, note: 1 } })
+    .sort({ seat_no: 1 })
+    .toArray();
+
+  const guestsBySession = new Map();
+  for (const g of allGuestRows) {
+    if (!guestsBySession.has(g.session_id)) guestsBySession.set(g.session_id, []);
+    guestsBySession.get(g.session_id).push({
+      seat_no: g.seat_no,
+      guest_name: g.guest_name,
+      note: g.note,
+    });
+  }
 
   const userRegBySession = new Map();
   if (userId) {
-    const userRegs = db
-      .prepare(
-        `SELECT *
-         FROM registrations
-         WHERE user_id = ?
-         ORDER BY id DESC`
-      )
-      .all(userId);
-
+    const userRegs = allRegs
+      .filter((r) => r.user_id === userId)
+      .sort((a, b) => b.id - a.id);
     for (const reg of userRegs) {
       const existing = userRegBySession.get(reg.session_id);
-      const isActive = [
-        'WAITLISTED',
-        'INVITED',
-        'CONFIRMED',
-        'ATTENDED',
-        'NO_SHOW',
-      ].includes(reg.status);
+      const isActive = ACTIVE_REG_STATUSES.includes(reg.status);
       if (!existing || isActive) {
-        if (
-          !existing ||
-          !['WAITLISTED', 'INVITED', 'CONFIRMED', 'ATTENDED', 'NO_SHOW'].includes(
-            existing.status
-          )
-        ) {
-          userRegBySession.set(reg.session_id, reg);
+        if (!existing || !ACTIVE_REG_STATUSES.includes(existing.status)) {
+          userRegBySession.set(reg.session_id, stripMongoId(reg));
         }
       }
     }
   }
 
-  const allSeatRows = db
-    .prepare(
-      `SELECT session_id, seat_no, status
-       FROM registrations
-       WHERE status IN ('CONFIRMED', 'INVITED', 'ATTENDED', 'NO_SHOW')
-         AND seat_no IS NOT NULL
-       ORDER BY seat_no ASC`
-    )
-    .all();
-
-  const occupiedBySession = new Map();
-  for (const row of allSeatRows) {
-    if (!occupiedBySession.has(row.session_id)) {
-      occupiedBySession.set(row.session_id, []);
-    }
-    occupiedBySession.get(row.session_id).push({
-      seat_no: row.seat_no,
-      kind: row.status === 'INVITED' ? 'INVITED' : 'CONFIRMED',
-    });
-  }
-
-  const allGuestRows = db
-    .prepare(
-      `SELECT session_id, seat_no, guest_name, note
-       FROM guest_seats
-       ORDER BY seat_no ASC`
-    )
-    .all();
-
-  const guestsBySession = new Map();
-  for (const row of allGuestRows) {
-    if (!guestsBySession.has(row.session_id)) {
-      guestsBySession.set(row.session_id, []);
-    }
-    guestsBySession.get(row.session_id).push({
-      seat_no: row.seat_no,
-      guest_name: row.guest_name,
-      note: row.note,
-    });
-  }
-
   const sessionsByWorkshop = new Map();
-  for (const rawSession of sessions) {
-    const enriched = enrichSessionMetrics(rawSession, now);
-    enriched.my_registration = userRegBySession.get(rawSession.id) || null;
-    enriched.occupied_seats = occupiedBySession.get(rawSession.id) || [];
-    enriched.guest_seats = guestsBySession.get(rawSession.id) || [];
-    if (!sessionsByWorkshop.has(rawSession.workshop_id)) {
-      sessionsByWorkshop.set(rawSession.workshop_id, []);
-    }
-    sessionsByWorkshop.get(rawSession.workshop_id).push(enriched);
+  for (const s of sessionsRaw) {
+    const ws = workshopMap.get(s.workshop_id);
+    const sessionRegs = regsBySession.get(s.id) || [];
+    const guestList = guestsBySession.get(s.id) || [];
+    const counts = summarizeSessionRegistrations(sessionRegs);
+
+    const occupiedSeats = sessionRegs
+      .filter((r) => ACTIVE_OCCUPIED_STATUSES.includes(r.status) && r.seat_no != null)
+      .sort((a, b) => a.seat_no - b.seat_no)
+      .map((r) => ({
+        seat_no: r.seat_no,
+        kind: r.status === 'INVITED' ? 'INVITED' : 'CONFIRMED',
+      }));
+
+    const enriched = enrichSessionMetrics(
+      {
+        ...stripMongoId(s),
+        workshop_status: ws?.status || 'PUBLISHED',
+        guest_count: guestList.length,
+        ...counts,
+      },
+      now
+    );
+    enriched.my_registration = userRegBySession.get(s.id) || null;
+    enriched.occupied_seats = occupiedSeats;
+    enriched.guest_seats = guestList;
+
+    if (!sessionsByWorkshop.has(s.workshop_id)) sessionsByWorkshop.set(s.workshop_id, []);
+    sessionsByWorkshop.get(s.workshop_id).push(enriched);
   }
 
-  return workshops.map((ws) => ({
-    ...ws,
+  return workshopsRaw.map((ws) => ({
+    ...stripMongoId(ws),
+    creator_name: creatorMap.get(ws.created_by) || '',
     sessions: sessionsByWorkshop.get(ws.id) || [],
   }));
 }
 
-export function createWorkshop(
+export async function createWorkshop(
   db,
   { actorId, title, description, speaker, status = 'PUBLISHED', sessions = [], now = new Date() }
 ) {
@@ -967,77 +1104,62 @@ export function createWorkshop(
     throw new AppError(400, 'INVALID_STATUS', 'Trạng thái workshop không hợp lệ.');
   }
 
-  const validatedSessions = Array.isArray(sessions)
-    ? sessions.map((s) => {
-        const resolved = resolveSessionLookupFields(db, s);
-        return validateSessionFields({ ...s, ...resolved });
-      })
-    : [];
+  const validatedSessions = [];
+  if (Array.isArray(sessions)) {
+    for (const s of sessions) {
+      const resolved = await resolveSessionLookupFields(db, s);
+      validatedSessions.push(validateSessionFields({ ...s, ...resolved }));
+    }
+  }
 
   const nowIso = now.toISOString();
 
-  return runImmediateTransaction(db, () => {
-    const wsRes = db
-      .prepare(
-        `INSERT INTO workshops (title, description, speaker, status, created_by, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`
-      )
-      .run(
-        cleanTitle,
-        cleanDescription,
-        cleanSpeaker,
+  return runImmediateTransaction(db, async (txSession) => {
+    const wsDoc = await insertDoc(
+      db,
+      'workshops',
+      {
+        title: cleanTitle,
+        description: cleanDescription,
+        speaker: cleanSpeaker,
         status,
-        actorId,
-        nowIso,
-        nowIso
-      );
-
-    const workshopId = Number(wsRes.lastInsertRowid);
-
-    const insertSession = db.prepare(`
-      INSERT INTO sessions (
-        workshop_id, label, start_at, end_at, reg_open_at, reg_close_at,
-        location, capacity, seat_rows, seat_cols, invite_window_minutes, attendance_finalized, created_at, updated_at
-      )
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
-    `);
+        created_by: actorId,
+        created_at: nowIso,
+        updated_at: nowIso,
+      },
+      txSession
+    );
 
     const createdSessions = [];
     for (const vs of validatedSessions) {
-      const sRes = insertSession.run(
-        workshopId,
-        vs.label,
-        vs.start_at,
-        vs.end_at,
-        vs.reg_open_at,
-        vs.reg_close_at,
-        vs.location,
-        vs.capacity,
-        vs.seat_rows,
-        vs.seat_cols,
-        vs.invite_window_minutes,
-        nowIso,
-        nowIso
+      const sDoc = await insertDoc(
+        db,
+        'sessions',
+        {
+          workshop_id: wsDoc.id,
+          ...vs,
+          attendance_finalized: 0,
+          _tx_seq: 0,
+          created_at: nowIso,
+          updated_at: nowIso,
+        },
+        txSession
       );
-      createdSessions.push({ id: Number(sRes.lastInsertRowid), ...vs });
+      createdSessions.push(sDoc);
     }
 
     return {
-      id: workshopId,
-      title: cleanTitle,
-      description: cleanDescription,
-      speaker: cleanSpeaker,
-      status,
+      ...wsDoc,
       sessions: createdSessions,
     };
   });
 }
 
-export function updateWorkshop(
+export async function updateWorkshop(
   db,
   { workshopId, title, description, speaker, status, now = new Date() }
 ) {
-  const existing = db.prepare('SELECT * FROM workshops WHERE id = ?').get(workshopId);
+  const existing = await db.collection('workshops').findOne({ id: Number(workshopId) });
   if (!existing) {
     throw new AppError(404, 'WORKSHOP_NOT_FOUND', 'Không tìm thấy workshop.');
   }
@@ -1057,28 +1179,53 @@ export function updateWorkshop(
 
   const nowIso = now.toISOString();
 
-  return runImmediateTransaction(db, () => {
-    db.prepare(
-      `UPDATE workshops
-       SET title = ?, description = ?, speaker = ?, status = ?, updated_at = ?
-       WHERE id = ?`
-    ).run(nextTitle, nextDescription, nextSpeaker, nextStatus, nowIso, workshopId);
-
-    return db.prepare('SELECT * FROM workshops WHERE id = ?').get(workshopId);
+  return runImmediateTransaction(db, async (txSession) => {
+    await db.collection('workshops').updateOne(
+      { id: Number(workshopId) },
+      {
+        $set: {
+          title: nextTitle,
+          description: nextDescription,
+          speaker: nextSpeaker,
+          status: nextStatus,
+          updated_at: nowIso,
+        },
+      },
+      txOpts(txSession)
+    );
+    const updated = await db
+      .collection('workshops')
+      .findOne({ id: Number(workshopId) }, txOpts(txSession));
+    return stripMongoId(updated);
   });
 }
 
-export function deleteWorkshop(db, { workshopId, now = new Date() }) {
-  const existing = db.prepare('SELECT * FROM workshops WHERE id = ?').get(workshopId);
+async function cascadeDeleteSessionsInTx(db, sessionIds, txSession) {
+  if (!sessionIds.length) return;
+  const filter = { session_id: { $in: sessionIds } };
+  await Promise.all([
+    db.collection('guest_seats').deleteMany(filter, txOpts(txSession)),
+    db.collection('email_invitations').deleteMany(filter, txOpts(txSession)),
+    db.collection('registrations').deleteMany(filter, txOpts(txSession)),
+    db.collection('registration_history').deleteMany(filter, txOpts(txSession)),
+    db.collection('session_changes').deleteMany(filter, txOpts(txSession)),
+    db.collection('notifications').deleteMany(filter, txOpts(txSession)),
+  ]);
+}
+
+export async function deleteWorkshop(db, { workshopId, now = new Date() }) {
+  const existing = await db.collection('workshops').findOne({ id: Number(workshopId) });
   if (!existing) {
     throw new AppError(404, 'WORKSHOP_NOT_FOUND', 'Không tìm thấy workshop.');
   }
 
+  const sessions = await db
+    .collection('sessions')
+    .find({ workshop_id: Number(workshopId) })
+    .toArray();
+
   const nowMs = now.getTime();
   if (existing.status === 'PUBLISHED') {
-    const sessions = db
-      .prepare('SELECT id, label, start_at, end_at FROM sessions WHERE workshop_id = ?')
-      .all(workshopId);
     const ongoing = sessions.find(
       (s) =>
         new Date(s.start_at).getTime() <= nowMs &&
@@ -1093,21 +1240,21 @@ export function deleteWorkshop(db, { workshopId, now = new Date() }) {
     }
   }
 
-  return runImmediateTransaction(db, () => {
-    db.prepare('DELETE FROM workshops WHERE id = ?').run(workshopId);
-    return { deleted: true, id: workshopId };
+  const sessionIds = sessions.map((s) => s.id);
+  return runImmediateTransaction(db, async (txSession) => {
+    await cascadeDeleteSessionsInTx(db, sessionIds, txSession);
+    await db
+      .collection('sessions')
+      .deleteMany({ workshop_id: Number(workshopId) }, txOpts(txSession));
+    await db
+      .collection('workshops')
+      .deleteOne({ id: Number(workshopId) }, txOpts(txSession));
+    return { deleted: true, id: Number(workshopId) };
   });
 }
 
 export async function deleteSession(db, { sessionId, now = new Date() }) {
-  const existing = db
-    .prepare(
-      `SELECT s.*, w.status as workshop_status
-       FROM sessions s
-       JOIN workshops w ON w.id = s.workshop_id
-       WHERE s.id = ?`
-    )
-    .get(sessionId);
+  const existing = await getSessionWithWorkshopInTx(db, sessionId);
   if (!existing) {
     throw new AppError(404, 'SESSION_NOT_FOUND', 'Không tìm thấy ca workshop.');
   }
@@ -1125,93 +1272,77 @@ export async function deleteSession(db, { sessionId, now = new Date() }) {
     );
   }
 
-  return withSessionTransaction(db, sessionId, () => {
-    db.prepare('DELETE FROM sessions WHERE id = ?').run(sessionId);
-    return { deleted: true, id: sessionId };
+  return withSessionTransaction(db, sessionId, async (txSession) => {
+    await cascadeDeleteSessionsInTx(db, [Number(sessionId)], txSession);
+    await db
+      .collection('sessions')
+      .deleteOne({ id: Number(sessionId) }, txOpts(txSession));
+    return { deleted: true, id: Number(sessionId) };
   });
 }
 
-export function createSession(db, { workshopId, payload, now = new Date() }) {
-  const workshop = db
-    .prepare('SELECT id, status FROM workshops WHERE id = ?')
-    .get(workshopId);
+export async function createSession(db, { workshopId, payload, now = new Date() }) {
+  const workshop = await db
+    .collection('workshops')
+    .findOne({ id: Number(workshopId) }, { projection: { id: 1, status: 1 } });
   if (!workshop) {
     throw new AppError(404, 'WORKSHOP_NOT_FOUND', 'Không tìm thấy workshop.');
   }
 
-  const resolved = resolveSessionLookupFields(db, payload);
+  const resolved = await resolveSessionLookupFields(db, payload);
   const vs = validateSessionFields({ ...payload, ...resolved });
   const nowIso = now.toISOString();
 
-  return runImmediateTransaction(db, () => {
-    const res = db
-      .prepare(
-        `INSERT INTO sessions (
-          workshop_id, label, start_at, end_at, reg_open_at, reg_close_at,
-          location, capacity, seat_rows, seat_cols, invite_window_minutes, attendance_finalized, created_at, updated_at
-        )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`
-      )
-      .run(
-        workshopId,
-        vs.label,
-        vs.start_at,
-        vs.end_at,
-        vs.reg_open_at,
-        vs.reg_close_at,
-        vs.location,
-        vs.capacity,
-        vs.seat_rows,
-        vs.seat_cols,
-        vs.invite_window_minutes,
-        nowIso,
-        nowIso
-      );
-
-    const sessionId = Number(res.lastInsertRowid);
-    const created = db
-      .prepare(
-        `SELECT s.*, w.status as workshop_status
-         FROM sessions s
-         JOIN workshops w ON w.id = s.workshop_id
-         WHERE s.id = ?`
-      )
-      .get(sessionId);
-    return enrichSessionMetrics(created, now);
+  return runImmediateTransaction(db, async (txSession) => {
+    const sDoc = await insertDoc(
+      db,
+      'sessions',
+      {
+        workshop_id: Number(workshopId),
+        ...vs,
+        attendance_finalized: 0,
+        _tx_seq: 0,
+        created_at: nowIso,
+        updated_at: nowIso,
+      },
+      txSession
+    );
+    return enrichSessionMetrics(
+      { ...sDoc, workshop_status: workshop.status },
+      now
+    );
   });
 }
 
 export async function getSessionSeats(db, { sessionId, userId, now = new Date() }) {
-  await withSessionTransaction(db, sessionId, () => {
-    sweepSessionExpiredInvitesInTx(db, sessionId, now);
+  await withSessionTransaction(db, sessionId, async (txSession) => {
+    await sweepSessionExpiredInvitesInTx(db, sessionId, now, txSession);
   });
 
-  const session = db
-    .prepare(
-      `SELECT s.*, w.status as workshop_status, w.title as workshop_title
-       FROM sessions s
-       JOIN workshops w ON w.id = s.workshop_id
-       WHERE s.id = ?`
-    )
-    .get(sessionId);
-
+  const session = await getSessionWithWorkshopInTx(db, sessionId);
   if (!session) {
     throw new AppError(404, 'SESSION_NOT_FOUND', 'Không tìm thấy ca workshop.');
   }
 
-  const regs = db
-    .prepare(
-      `SELECT seat_no, user_id, status
-       FROM registrations
-       WHERE session_id = ?
-         AND status IN ('CONFIRMED', 'INVITED', 'ATTENDED', 'NO_SHOW')
-         AND seat_no IS NOT NULL`
+  const regs = await db
+    .collection('registrations')
+    .find(
+      {
+        session_id: Number(sessionId),
+        status: { $in: ACTIVE_OCCUPIED_STATUSES },
+        seat_no: { $ne: null },
+      },
+      { projection: { seat_no: 1, user_id: 1, status: 1 } }
     )
-    .all(sessionId);
+    .toArray();
 
-  const guests = db
-    .prepare('SELECT seat_no, guest_name, note FROM guest_seats WHERE session_id = ?')
-    .all(sessionId);
+  const guests = await db
+    .collection('guest_seats')
+    .find(
+      { session_id: Number(sessionId) },
+      { projection: { seat_no: 1, guest_name: 1, note: 1 } }
+    )
+    .toArray();
 
   const regBySeat = new Map(regs.map((r) => [r.seat_no, r]));
   const guestBySeat = new Map(guests.map((g) => [g.seat_no, g]));
@@ -1293,16 +1424,8 @@ export async function addGuestSeat(
     throw new AppError(400, 'INVALID_GUEST_NOTE', 'Ghi chú khách mời tối đa 200 ký tự.');
   }
 
-  return withSessionTransaction(db, sessionId, () => {
-    const session = db
-      .prepare(
-        `SELECT s.*, w.status as workshop_status
-         FROM sessions s
-         JOIN workshops w ON w.id = s.workshop_id
-         WHERE s.id = ?`
-      )
-      .get(sessionId);
-
+  return withSessionTransaction(db, sessionId, async (txSession) => {
+    const session = await getSessionWithWorkshopInTx(db, sessionId, txSession);
     if (!session) {
       throw new AppError(404, 'SESSION_NOT_FOUND', 'Không tìm thấy ca workshop.');
     }
@@ -1323,60 +1446,52 @@ export async function addGuestSeat(
       );
     }
 
-    const occupiedByStudent = db
-      .prepare(
-        `SELECT id FROM registrations
-         WHERE session_id = ?
-           AND seat_no = ?
-           AND status IN ('CONFIRMED', 'INVITED', 'ATTENDED', 'NO_SHOW')`
-      )
-      .get(sessionId, numSeat);
-
+    const occupiedByStudent = await db.collection('registrations').findOne(
+      {
+        session_id: Number(sessionId),
+        seat_no: numSeat,
+        status: { $in: ACTIVE_OCCUPIED_STATUSES },
+      },
+      txOpts(txSession)
+    );
     if (occupiedByStudent) {
       throw new AppError(409, 'SEAT_TAKEN', 'Ghế này đang được giữ bởi sinh viên.');
     }
 
-    const existingGuest = db
-      .prepare('SELECT id FROM guest_seats WHERE session_id = ? AND seat_no = ?')
-      .get(sessionId, numSeat);
-
+    const existingGuest = await db
+      .collection('guest_seats')
+      .findOne({ session_id: Number(sessionId), seat_no: numSeat }, txOpts(txSession));
     if (existingGuest) {
       throw new AppError(409, 'GUEST_SEAT_EXISTS', 'Ghế này đã được đánh dấu là khách mời.');
     }
 
-    const totalUsed =
-      db
-        .prepare(
-          `SELECT COUNT(*) as cnt FROM registrations
-           WHERE session_id = ? AND status IN ('CONFIRMED', 'INVITED', 'ATTENDED', 'NO_SHOW')`
-        )
-        .get(sessionId).cnt +
-      db
-        .prepare('SELECT COUNT(*) as cnt FROM guest_seats WHERE session_id = ?')
-        .get(sessionId).cnt;
+    const regUsedCount = await db
+      .collection('registrations')
+      .countDocuments(
+        { session_id: Number(sessionId), status: { $in: ACTIVE_OCCUPIED_STATUSES } },
+        txOpts(txSession)
+      );
+    const guestCount = await db
+      .collection('guest_seats')
+      .countDocuments({ session_id: Number(sessionId) }, txOpts(txSession));
 
-    if (totalUsed >= session.capacity) {
+    if (regUsedCount + guestCount >= session.capacity) {
       throw new AppError(409, 'OVER_CAPACITY', 'Không còn chỗ trống trong sức chứa của ca.');
     }
 
-    const nowIso = now.toISOString();
-    const res = db
-      .prepare(
-        `INSERT INTO guest_seats (session_id, seat_no, guest_name, note, created_by, created_at)
-         VALUES (?, ?, ?, ?, ?, ?)`
-      )
-      .run(
-        sessionId,
-        numSeat,
-        cleanGuestName,
-        cleanNote || null,
-        actorId,
-        nowIso
-      );
-
-    return db
-      .prepare('SELECT * FROM guest_seats WHERE id = ?')
-      .get(Number(res.lastInsertRowid));
+    return insertDoc(
+      db,
+      'guest_seats',
+      {
+        session_id: Number(sessionId),
+        seat_no: numSeat,
+        guest_name: cleanGuestName,
+        note: cleanNote || null,
+        created_by: actorId,
+        created_at: now.toISOString(),
+      },
+      txSession
+    );
   });
 }
 
@@ -1386,8 +1501,10 @@ export async function removeGuestSeat(db, { sessionId, seatNo, now = new Date() 
     throw new AppError(400, 'INVALID_SEAT', 'Số ghế không hợp lệ.');
   }
 
-  return withSessionTransaction(db, sessionId, () => {
-    const session = db.prepare('SELECT * FROM sessions WHERE id = ?').get(sessionId);
+  return withSessionTransaction(db, sessionId, async (txSession) => {
+    const session = await db
+      .collection('sessions')
+      .findOne({ id: Number(sessionId) }, txOpts(txSession));
     if (!session) {
       throw new AppError(404, 'SESSION_NOT_FOUND', 'Không tìm thấy ca workshop.');
     }
@@ -1400,40 +1517,52 @@ export async function removeGuestSeat(db, { sessionId, seatNo, now = new Date() 
       );
     }
 
-    const existing = db
-      .prepare('SELECT id FROM guest_seats WHERE session_id = ? AND seat_no = ?')
-      .get(sessionId, numSeat);
-
+    const existing = await db
+      .collection('guest_seats')
+      .findOne({ session_id: Number(sessionId), seat_no: numSeat }, txOpts(txSession));
     if (!existing) {
       throw new AppError(404, 'GUEST_SEAT_NOT_FOUND', 'Không tìm thấy ghế khách mời này.');
     }
 
-    db.prepare('DELETE FROM guest_seats WHERE id = ?').run(existing.id);
+    await db
+      .collection('guest_seats')
+      .deleteOne({ id: existing.id }, txOpts(txSession));
     return { deleted: true, seat_no: numSeat };
   });
 }
 
-function checkScheduleConflictInTx(db, { userId, session, excludeRegistrationId = null }) {
-  const activeHoldings = db
-    .prepare(
-      `SELECT r.id as reg_id, s.id as session_id, s.label as session_label,
-              s.start_at, s.end_at, w.title as workshop_title
-       FROM registrations r
-       JOIN sessions s ON s.id = r.session_id
-       JOIN workshops w ON w.id = s.workshop_id
-       WHERE r.user_id = ?
-         AND r.status IN ('CONFIRMED', 'INVITED', 'ATTENDED', 'NO_SHOW')
-         AND r.session_id != ?`
+async function checkScheduleConflictInTx(
+  db,
+  { userId, session, excludeRegistrationId = null, txSession = null }
+) {
+  const activeRegs = await db
+    .collection('registrations')
+    .find(
+      {
+        user_id: Number(userId),
+        status: { $in: ACTIVE_OCCUPIED_STATUSES },
+        session_id: { $ne: Number(session.id) },
+      },
+      txOpts(txSession)
     )
-    .all(userId, session.id);
+    .toArray();
 
-  for (const other of activeHoldings) {
-    if (excludeRegistrationId && other.reg_id === excludeRegistrationId) continue;
-    if (intervalsOverlap(session.start_at, session.end_at, other.start_at, other.end_at)) {
+  for (const reg of activeRegs) {
+    if (excludeRegistrationId && reg.id === excludeRegistrationId) continue;
+    const otherSession = await getSessionWithWorkshopInTx(db, reg.session_id, txSession);
+    if (!otherSession) continue;
+    if (
+      intervalsOverlap(
+        session.start_at,
+        session.end_at,
+        otherSession.start_at,
+        otherSession.end_at
+      )
+    ) {
       throw new AppError(
         409,
         'SCHEDULE_CONFLICT',
-        `Trùng khung giờ với ca "${other.session_label}" (${other.workshop_title}). Bạn không thể giữ hai ca giao nhau về thời gian.`
+        `Trùng khung giờ với ca "${otherSession.label}" (${otherSession.workshop_title}). Bạn không thể giữ hai ca giao nhau về thời gian.`
       );
     }
   }
@@ -1443,24 +1572,16 @@ export async function registerForSession(
   db,
   { userId, sessionId, preferredSeatNo = null, now = new Date() }
 ) {
-  return withSessionTransaction(db, sessionId, () => {
+  return withSessionTransaction(db, sessionId, async (txSession) => {
     const nowIso = now.toISOString();
     const nowMs = now.getTime();
 
-    const session = db
-      .prepare(
-        `SELECT s.*, w.title as workshop_title, w.status as workshop_status
-         FROM sessions s
-         JOIN workshops w ON w.id = s.workshop_id
-         WHERE s.id = ?`
-      )
-      .get(sessionId);
-
+    const session = await getSessionWithWorkshopInTx(db, sessionId, txSession);
     if (!session) {
       throw new AppError(404, 'SESSION_NOT_FOUND', 'Không tìm thấy ca workshop.');
     }
 
-    sweepSessionExpiredInvitesInTx(db, sessionId, now);
+    await sweepSessionExpiredInvitesInTx(db, sessionId, now, txSession);
 
     if (session.workshop_status !== 'PUBLISHED') {
       throw new AppError(
@@ -1481,55 +1602,47 @@ export async function registerForSession(
       throw new AppError(409, 'REGISTRATION_CLOSED', 'Ca này đã đóng đăng ký.');
     }
 
-    const existingActive = db
-      .prepare(
-        `SELECT id, status, waitlist_no
-         FROM registrations
-         WHERE user_id = ?
-           AND session_id = ?
-           AND status IN ('WAITLISTED', 'INVITED', 'CONFIRMED', 'ATTENDED', 'NO_SHOW')`
-      )
-      .get(userId, sessionId);
-
+    const existingActive = await db.collection('registrations').findOne(
+      {
+        user_id: Number(userId),
+        session_id: Number(sessionId),
+        status: { $in: ACTIVE_REG_STATUSES },
+      },
+      txOpts(txSession)
+    );
     if (existingActive) {
-      throw new AppError(
-        409,
-        'ALREADY_REGISTERED',
-        'Bạn đã đăng ký ca này rồi.'
-      );
+      throw new AppError(409, 'ALREADY_REGISTERED', 'Bạn đã đăng ký ca này rồi.');
     }
 
-    // Hard schedule conflict guard inside transaction
-    checkScheduleConflictInTx(db, { userId, session });
+    await checkScheduleConflictInTx(db, { userId, session, txSession });
 
-    const guestSet = getGuestSeatSetInTx(db, sessionId);
-    const usedRows = db
-      .prepare(
-        `SELECT seat_no
-         FROM registrations
-         WHERE session_id = ?
-           AND status IN ('CONFIRMED', 'INVITED', 'ATTENDED', 'NO_SHOW')
-           AND seat_no IS NOT NULL`
+    const guestSet = await getGuestSeatSetInTx(db, sessionId, txSession);
+    const usedRows = await db
+      .collection('registrations')
+      .find(
+        {
+          session_id: Number(sessionId),
+          status: { $in: ACTIVE_OCCUPIED_STATUSES },
+          seat_no: { $ne: null },
+        },
+        { projection: { seat_no: 1 }, ...txOpts(txSession) }
       )
-      .all(sessionId);
+      .toArray();
     const usedSet = new Set(usedRows.map((r) => r.seat_no));
 
-    const seatsHeld = db
-      .prepare(
-        `SELECT COUNT(*) as cnt
-         FROM registrations
-         WHERE session_id = ?
-           AND status IN ('CONFIRMED', 'INVITED', 'ATTENDED', 'NO_SHOW')`
-      )
-      .get(sessionId).cnt;
+    const seatsHeld = await db
+      .collection('registrations')
+      .countDocuments(
+        { session_id: Number(sessionId), status: { $in: ACTIVE_OCCUPIED_STATUSES } },
+        txOpts(txSession)
+      );
 
-    const waitlistedCount = db
-      .prepare(
-        `SELECT COUNT(*) as cnt
-         FROM registrations
-         WHERE session_id = ? AND status = 'WAITLISTED'`
-      )
-      .get(sessionId).cnt;
+    const waitlistedCount = await db
+      .collection('registrations')
+      .countDocuments(
+        { session_id: Number(sessionId), status: 'WAITLISTED' },
+        txOpts(txSession)
+      );
 
     const availableSeats = session.capacity - guestSet.size - seatsHeld;
 
@@ -1565,87 +1678,100 @@ export async function registerForSession(
       const assignedSeatNo =
         preferredSeatNo !== null && preferredSeatNo !== undefined
           ? Number(preferredSeatNo)
-          : getNextAvailableSeatNoInTx(db, sessionId, session.capacity, null, guestSet);
+          : await getNextAvailableSeatNoInTx(
+              db,
+              sessionId,
+              session.capacity,
+              null,
+              guestSet,
+              txSession
+            );
 
-      let res;
+      let registration;
       try {
-        res = db
-          .prepare(
-            `INSERT INTO registrations (
-              user_id, session_id, status, waitlist_no, seat_no, invite_expires_at,
-              invited_at, confirmed_at, attended_at, cancelled_at, created_at, updated_at
-            )
-            VALUES (?, ?, 'CONFIRMED', NULL, ?, NULL, NULL, ?, NULL, NULL, ?, ?)`
-          )
-          .run(userId, sessionId, assignedSeatNo, nowIso, nowIso, nowIso);
+        registration = await insertDoc(
+          db,
+          'registrations',
+          {
+            user_id: Number(userId),
+            session_id: Number(sessionId),
+            status: 'CONFIRMED',
+            waitlist_no: null,
+            seat_no: assignedSeatNo,
+            invite_expires_at: null,
+            invited_at: null,
+            confirmed_at: nowIso,
+            attended_at: null,
+            cancelled_at: null,
+            created_at: nowIso,
+            updated_at: nowIso,
+          },
+          txSession
+        );
       } catch (err) {
-        if (String(err?.message || '').includes('uq_session_seat_active')) {
+        if (isDuplicateKeyError(err, 'uq_session_seat_active')) {
           throw new AppError(409, 'SEAT_TAKEN', 'Ghế đã có người chọn.');
         }
         throw err;
       }
 
-      const regId = Number(res.lastInsertRowid);
+      await insertHistoryInTx(db, txSession, {
+        registration_id: registration.id,
+        session_id: Number(sessionId),
+        user_id: Number(userId),
+        old_status: null,
+        new_status: 'CONFIRMED',
+        actor_id: Number(userId),
+        actor_type: 'SV',
+        reason: 'Đăng ký chỗ thành công',
+        created_at: nowIso,
+      });
 
-      db.prepare(
-        `INSERT INTO registration_history (
-          registration_id, session_id, user_id, old_status, new_status, actor_id, actor_type, reason, created_at
-        )
-        VALUES (?, ?, ?, NULL, 'CONFIRMED', ?, 'SV', 'Đăng ký chỗ thành công', ?)`
-      ).run(regId, sessionId, userId, userId, nowIso);
+      await insertNotificationInTx(db, txSession, {
+        user_id: Number(userId),
+        session_id: Number(sessionId),
+        registration_id: registration.id,
+        type: 'REGISTRATION_CONFIRMED',
+        title: 'Đăng ký tham dự thành công',
+        message: `Bạn đã có chỗ tại "${session.label}" (${session.workshop_title}). Địa điểm: ${session.location}, bắt đầu lúc ${formatViDateTime(session.start_at)}.`,
+        created_at: nowIso,
+      });
 
-      db.prepare(
-        `INSERT INTO notifications (
-          user_id, session_id, registration_id, type, title, message, is_read, created_at
-        )
-        VALUES (?, ?, ?, 'REGISTRATION_CONFIRMED', ?, ?, 0, ?)`
-      ).run(
-        userId,
-        sessionId,
-        regId,
-        'Đăng ký tham dự thành công',
-        `Bạn đã có chỗ tại "${session.label}" (${session.workshop_title}). Địa điểm: ${session.location}, bắt đầu lúc ${formatViDateTime(session.start_at)}.`,
-        nowIso
-      );
-
-      const registration = db
-        .prepare('SELECT * FROM registrations WHERE id = ?')
-        .get(regId);
-
-      return {
-        registration,
-        message: 'Đã có chỗ',
-      };
+      return { registration, message: 'Đã có chỗ' };
     }
 
     const nextWaitlistNo = waitlistedCount + 1;
-    const res = db
-      .prepare(
-        `INSERT INTO registrations (
-          user_id, session_id, status, waitlist_no, invite_expires_at,
-          invited_at, confirmed_at, attended_at, cancelled_at, created_at, updated_at
-        )
-        VALUES (?, ?, 'WAITLISTED', ?, NULL, NULL, NULL, NULL, NULL, ?, ?)`
-      )
-      .run(userId, sessionId, nextWaitlistNo, nowIso, nowIso);
-
-    const regId = Number(res.lastInsertRowid);
-
-    db.prepare(
-      `INSERT INTO registration_history (
-        registration_id, session_id, user_id, old_status, new_status, actor_id, actor_type, reason, created_at
-      )
-      VALUES (?, ?, ?, NULL, 'WAITLISTED', ?, 'SV', ?, ?)`
-    ).run(
-      regId,
-      sessionId,
-      userId,
-      userId,
-      `Vào danh sách chờ vị trí #${nextWaitlistNo}`,
-      nowIso
+    const registration = await insertDoc(
+      db,
+      'registrations',
+      {
+        user_id: Number(userId),
+        session_id: Number(sessionId),
+        status: 'WAITLISTED',
+        waitlist_no: nextWaitlistNo,
+        seat_no: null,
+        invite_expires_at: null,
+        invited_at: null,
+        confirmed_at: null,
+        attended_at: null,
+        cancelled_at: null,
+        created_at: nowIso,
+        updated_at: nowIso,
+      },
+      txSession
     );
 
-    const registration = db.prepare('SELECT * FROM registrations WHERE id = ?').get(regId);
+    await insertHistoryInTx(db, txSession, {
+      registration_id: registration.id,
+      session_id: Number(sessionId),
+      user_id: Number(userId),
+      old_status: null,
+      new_status: 'WAITLISTED',
+      actor_id: Number(userId),
+      actor_type: 'SV',
+      reason: `Vào danh sách chờ vị trí #${nextWaitlistNo}`,
+      created_at: nowIso,
+    });
 
     return {
       registration,
@@ -1655,29 +1781,27 @@ export async function registerForSession(
 }
 
 export async function cancelRegistration(db, { registrationId, userId, now = new Date() }) {
-  const lookup = db
-    .prepare('SELECT id, session_id, user_id FROM registrations WHERE id = ?')
-    .get(registrationId);
+  const lookup = await db
+    .collection('registrations')
+    .findOne({ id: Number(registrationId) });
 
   if (!lookup) {
     throw new AppError(404, 'REGISTRATION_NOT_FOUND', 'Không tìm thấy lượt đăng ký.');
   }
   if (lookup.user_id !== userId) {
-    throw new AppError(403, 'FORBIDDEN', 'Bạn không có quyền thao tác trên đăng ký này.');
+    throw new AppError(403, 'FORBIDDEN', 'Bạn không có quyền hủy đăng ký của người khác.');
   }
 
-  const outcome = await withSessionTransaction(db, lookup.session_id, () => {
+  const outcome = await withSessionTransaction(db, lookup.session_id, async (txSession) => {
     const nowIso = now.toISOString();
     const nowMs = now.getTime();
 
-    sweepSessionExpiredInvitesInTx(db, lookup.session_id, now);
+    await sweepSessionExpiredInvitesInTx(db, lookup.session_id, now, txSession);
 
-    const reg = db
-      .prepare('SELECT * FROM registrations WHERE id = ?')
-      .get(registrationId);
-    const session = db
-      .prepare('SELECT * FROM sessions WHERE id = ?')
-      .get(lookup.session_id);
+    const reg = await db
+      .collection('registrations')
+      .findOne({ id: Number(registrationId) }, txOpts(txSession));
+    const session = await getSessionWithWorkshopInTx(db, lookup.session_id, txSession);
 
     if (reg.status === 'EXPIRED') {
       return { alreadyExpired: true };
@@ -1702,16 +1826,20 @@ export async function cancelRegistration(db, { registrationId, userId, now = new
     const oldStatus = reg.status;
     const oldSeatNo = reg.seat_no;
 
-    db.prepare(
-      `UPDATE registrations
-       SET status = 'CANCELLED',
-           waitlist_no = NULL,
-           seat_no = NULL,
-           invite_expires_at = NULL,
-           cancelled_at = ?,
-           updated_at = ?
-       WHERE id = ?`
-    ).run(nowIso, nowIso, registrationId);
+    await db.collection('registrations').updateOne(
+      { id: Number(registrationId) },
+      {
+        $set: {
+          status: 'CANCELLED',
+          waitlist_no: null,
+          seat_no: null,
+          invite_expires_at: null,
+          cancelled_at: nowIso,
+          updated_at: nowIso,
+        },
+      },
+      txOpts(txSession)
+    );
 
     const reasonMap = {
       WAITLISTED: 'Rời danh sách chờ',
@@ -1719,76 +1847,66 @@ export async function cancelRegistration(db, { registrationId, userId, now = new
       CONFIRMED: 'Hủy chỗ đã đăng ký',
     };
 
-    db.prepare(
-      `INSERT INTO registration_history (
-        registration_id, session_id, user_id, old_status, new_status, actor_id, actor_type, reason, created_at
-      )
-      VALUES (?, ?, ?, ?, 'CANCELLED', ?, 'SV', ?, ?)`
-    ).run(
-      registrationId,
-      lookup.session_id,
-      userId,
-      oldStatus,
-      userId,
-      reasonMap[oldStatus],
-      nowIso
-    );
+    await insertHistoryInTx(db, txSession, {
+      registration_id: Number(registrationId),
+      session_id: lookup.session_id,
+      user_id: userId,
+      old_status: oldStatus,
+      new_status: 'CANCELLED',
+      actor_id: userId,
+      actor_type: 'SV',
+      reason: reasonMap[oldStatus],
+      created_at: nowIso,
+    });
 
     let promoted = [];
     if (oldStatus === 'WAITLISTED') {
-      resequenceWaitlistInTx(db, lookup.session_id, nowIso);
+      await resequenceWaitlistInTx(db, lookup.session_id, nowIso, txSession);
     } else {
-      promoted = promoteWaitlistInTx(db, lookup.session_id, now);
+      promoted = await promoteWaitlistInTx(db, lookup.session_id, now, txSession);
     }
 
-    const emailInviteUpdate = db
-      .prepare(
-        `UPDATE email_invitations
-         SET status = 'CANCELLED'
-         WHERE registration_id = ?`
-      )
-      .run(registrationId);
+    const emailInviteUpdate = await db
+      .collection('email_invitations')
+      .updateMany(
+        { registration_id: Number(registrationId) },
+        { $set: { status: 'CANCELLED' } },
+        txOpts(txSession)
+      );
 
     if (oldStatus === 'INVITED') {
-      const svUser = db.prepare('SELECT full_name, email FROM users WHERE id = ?').get(userId);
-      const sessInfo = db
-        .prepare(
-          `SELECT s.label, s.capacity, s.seat_cols, w.title as workshop_title
-           FROM sessions s
-           JOIN workshops w ON w.id = s.workshop_id
-           WHERE s.id = ?`
-        )
-        .get(lookup.session_id);
-      const cols = sessInfo?.seat_cols || getDefaultGridCols(sessInfo?.capacity || session.capacity);
+      const svUser = await db
+        .collection('users')
+        .findOne({ id: userId }, { projection: { full_name: 1, email: 1 }, ...txOpts(txSession) });
+      const cols = session.seat_cols || getDefaultGridCols(session.capacity);
       const seatLabel = oldSeatNo ? formatSeatCode(oldSeatNo, cols) : null;
-      const prefix = emailInviteUpdate.changes > 0 ? 'hủy lời mời qua email' : 'hủy lời mời giữ chỗ';
-      notifyOrganizersInTx(db, {
+      const prefix =
+        emailInviteUpdate.modifiedCount > 0 || emailInviteUpdate.matchedCount > 0
+          ? 'hủy lời mời qua email'
+          : 'hủy lời mời giữ chỗ';
+      await notifyOrganizersInTx(db, txSession, {
         sessionId: lookup.session_id,
-        registrationId,
+        registrationId: Number(registrationId),
         type: 'INVITE_DECLINED',
         title: 'Sinh viên từ chối / hủy lời mời',
-        message: `${svUser?.full_name || 'Sinh viên'} (${svUser?.email || ''}) đã ${prefix} cho "${sessInfo?.label || session.label}"${seatLabel ? ` (ghế ${seatLabel})` : ''}.`,
+        message: `${svUser?.full_name || 'Sinh viên'} (${svUser?.email || ''}) đã ${prefix} cho "${session.label}"${seatLabel ? ` (ghế ${seatLabel})` : ''}.`,
         nowIso,
       });
     }
 
-    const updated = db
-      .prepare('SELECT * FROM registrations WHERE id = ?')
-      .get(registrationId);
+    const updated = await db
+      .collection('registrations')
+      .findOne({ id: Number(registrationId) }, txOpts(txSession));
 
     return {
       alreadyExpired: false,
-      registration: updated,
+      registration: stripMongoId(updated),
       promotedCount: promoted.length,
     };
   });
 
   if (outcome.alreadyExpired) {
-    throw new AppError(
-      409,
-      'INVITE_ALREADY_EXPIRED',
-      'Lời mời xác nhận chỗ đã hết hạn trước đó.'
-    );
+    throw new AppError(409, 'ALREADY_EXPIRED', 'Lời mời của bạn đã hết hạn trước đó.');
   }
 
   return outcome;
@@ -1798,9 +1916,9 @@ export async function confirmInvite(
   db,
   { registrationId, userId, seatNo = null, now = new Date() }
 ) {
-  const lookup = db
-    .prepare('SELECT id, session_id, user_id FROM registrations WHERE id = ?')
-    .get(registrationId);
+  const lookup = await db
+    .collection('registrations')
+    .findOne({ id: Number(registrationId) });
 
   if (!lookup) {
     throw new AppError(404, 'REGISTRATION_NOT_FOUND', 'Không tìm thấy lượt đăng ký.');
@@ -1809,21 +1927,14 @@ export async function confirmInvite(
     throw new AppError(403, 'FORBIDDEN', 'Bạn không có quyền xác nhận đăng ký này.');
   }
 
-  const outcome = await withSessionTransaction(db, lookup.session_id, () => {
+  const outcome = await withSessionTransaction(db, lookup.session_id, async (txSession) => {
     const nowIso = now.toISOString();
     const nowMs = now.getTime();
 
-    const reg = db
-      .prepare('SELECT * FROM registrations WHERE id = ?')
-      .get(registrationId);
-    const session = db
-      .prepare(
-        `SELECT s.*, w.title as workshop_title
-         FROM sessions s
-         JOIN workshops w ON w.id = s.workshop_id
-         WHERE s.id = ?`
-      )
-      .get(lookup.session_id);
+    const reg = await db
+      .collection('registrations')
+      .findOne({ id: Number(registrationId) }, txOpts(txSession));
+    const session = await getSessionWithWorkshopInTx(db, lookup.session_id, txSession);
 
     if (reg.status === 'EXPIRED') {
       return { expired: true };
@@ -1839,17 +1950,18 @@ export async function confirmInvite(
 
     const expiresMs = new Date(reg.invite_expires_at).getTime();
     if (nowMs > expiresMs) {
-      sweepSessionExpiredInvitesInTx(db, lookup.session_id, now);
+      await sweepSessionExpiredInvitesInTx(db, lookup.session_id, now, txSession);
       return { expired: true };
     }
 
-    checkScheduleConflictInTx(db, {
+    await checkScheduleConflictInTx(db, {
       userId,
       session,
-      excludeRegistrationId: registrationId,
+      excludeRegistrationId: Number(registrationId),
+      txSession,
     });
 
-    const guestSet = getGuestSeatSetInTx(db, lookup.session_id);
+    const guestSet = await getGuestSeatSetInTx(db, lookup.session_id, txSession);
     let chosenSeatNo = reg.seat_no;
 
     if (seatNo !== null && seatNo !== undefined) {
@@ -1860,90 +1972,100 @@ export async function confirmInvite(
       if (guestSet.has(requested)) {
         throw new AppError(409, 'GUEST_SEAT', 'Ghế này dành cho khách mời.');
       }
-      const conflictSeat = db
-        .prepare(
-          `SELECT id FROM registrations
-           WHERE session_id = ?
-             AND seat_no = ?
-             AND id != ?
-             AND status IN ('CONFIRMED', 'INVITED', 'ATTENDED', 'NO_SHOW')`
-        )
-        .get(lookup.session_id, requested, registrationId);
+      const conflictSeat = await db.collection('registrations').findOne(
+        {
+          session_id: lookup.session_id,
+          seat_no: requested,
+          id: { $ne: Number(registrationId) },
+          status: { $in: ACTIVE_OCCUPIED_STATUSES },
+        },
+        txOpts(txSession)
+      );
       if (conflictSeat) {
         throw new AppError(409, 'SEAT_TAKEN', 'Ghế đã có người chọn.');
       }
       chosenSeatNo = requested;
     } else if (chosenSeatNo == null) {
-      chosenSeatNo = getNextAvailableSeatNoInTx(
+      chosenSeatNo = await getNextAvailableSeatNoInTx(
         db,
         lookup.session_id,
         session.capacity,
         null,
-        guestSet
+        guestSet,
+        txSession
       );
     }
 
     try {
-      db.prepare(
-        `UPDATE registrations
-         SET status = 'CONFIRMED',
-             seat_no = ?,
-             invite_expires_at = NULL,
-             confirmed_at = ?,
-             updated_at = ?
-         WHERE id = ?`
-      ).run(chosenSeatNo, nowIso, nowIso, registrationId);
+      await db.collection('registrations').updateOne(
+        { id: Number(registrationId) },
+        {
+          $set: {
+            status: 'CONFIRMED',
+            seat_no: chosenSeatNo,
+            invite_expires_at: null,
+            confirmed_at: nowIso,
+            updated_at: nowIso,
+          },
+        },
+        txOpts(txSession)
+      );
     } catch (err) {
-      if (String(err?.message || '').includes('uq_session_seat_active')) {
+      if (isDuplicateKeyError(err, 'uq_session_seat_active')) {
         throw new AppError(409, 'SEAT_TAKEN', 'Ghế đã có người chọn.');
       }
       throw err;
     }
 
-    db.prepare(
-      `INSERT INTO registration_history (
-        registration_id, session_id, user_id, old_status, new_status, actor_id, actor_type, reason, created_at
-      )
-      VALUES (?, ?, ?, 'INVITED', 'CONFIRMED', ?, 'SV', 'Xác nhận lời mời giữ chỗ', ?)`
-    ).run(registrationId, lookup.session_id, userId, userId, nowIso);
+    await insertHistoryInTx(db, txSession, {
+      registration_id: Number(registrationId),
+      session_id: lookup.session_id,
+      user_id: userId,
+      old_status: 'INVITED',
+      new_status: 'CONFIRMED',
+      actor_id: userId,
+      actor_type: 'SV',
+      reason: 'Xác nhận lời mời giữ chỗ',
+      created_at: nowIso,
+    });
 
-    db.prepare(
-      `INSERT INTO notifications (
-        user_id, session_id, registration_id, type, title, message, is_read, created_at
-      )
-      VALUES (?, ?, ?, 'REGISTRATION_CONFIRMED', ?, ?, 0, ?)`
-    ).run(
-      userId,
-      lookup.session_id,
-      registrationId,
-      'Đã xác nhận chỗ tham dự',
-      `Bạn đã xác nhận chỗ cho "${session.label}" (${session.workshop_title}). Địa điểm: ${session.location}, bắt đầu lúc ${formatViDateTime(session.start_at)}.`,
-      nowIso
-    );
+    await insertNotificationInTx(db, txSession, {
+      user_id: userId,
+      session_id: lookup.session_id,
+      registration_id: Number(registrationId),
+      type: 'REGISTRATION_CONFIRMED',
+      title: 'Đã xác nhận chỗ tham dự',
+      message: `Bạn đã xác nhận chỗ cho "${session.label}" (${session.workshop_title}). Địa điểm: ${session.location}, bắt đầu lúc ${formatViDateTime(session.start_at)}.`,
+      created_at: nowIso,
+    });
 
-    db.prepare(
-      `UPDATE email_invitations
-       SET status = 'ACCEPTED'
-       WHERE registration_id = ?`
-    ).run(registrationId);
+    await db
+      .collection('email_invitations')
+      .updateMany(
+        { registration_id: Number(registrationId) },
+        { $set: { status: 'ACCEPTED' } },
+        txOpts(txSession)
+      );
 
-    const svUser = db.prepare('SELECT full_name, email FROM users WHERE id = ?').get(userId);
+    const svUser = await db
+      .collection('users')
+      .findOne({ id: userId }, { projection: { full_name: 1, email: 1 }, ...txOpts(txSession) });
     const cols = session.seat_cols || getDefaultGridCols(session.capacity);
     const seatLabel = chosenSeatNo ? formatSeatCode(chosenSeatNo, cols) : null;
-    notifyOrganizersInTx(db, {
+    await notifyOrganizersInTx(db, txSession, {
       sessionId: lookup.session_id,
-      registrationId,
+      registrationId: Number(registrationId),
       type: 'INVITE_CONFIRMED',
       title: 'Sinh viên đã xác nhận lời mời',
       message: `${svUser?.full_name || 'Sinh viên'} (${svUser?.email || ''}) đã xác nhận tham dự "${session.label}" (${session.workshop_title})${seatLabel ? ` tại ghế ${seatLabel}` : ''}.`,
       nowIso,
     });
 
-    const updated = db
-      .prepare('SELECT * FROM registrations WHERE id = ?')
-      .get(registrationId);
+    const updated = await db
+      .collection('registrations')
+      .findOne({ id: Number(registrationId) }, txOpts(txSession));
 
-    return { expired: false, registration: updated };
+    return { expired: false, registration: stripMongoId(updated) };
   });
 
   if (outcome.expired) {
@@ -1958,9 +2080,9 @@ export async function confirmInvite(
 }
 
 export async function declineInvite(db, { registrationId, userId, now = new Date() }) {
-  const lookup = db
-    .prepare('SELECT id, session_id, user_id FROM registrations WHERE id = ?')
-    .get(registrationId);
+  const lookup = await db
+    .collection('registrations')
+    .findOne({ id: Number(registrationId) });
 
   if (!lookup) {
     throw new AppError(404, 'REGISTRATION_NOT_FOUND', 'Không tìm thấy lượt đăng ký.');
@@ -1969,13 +2091,13 @@ export async function declineInvite(db, { registrationId, userId, now = new Date
     throw new AppError(403, 'FORBIDDEN', 'Bạn không có quyền thao tác trên đăng ký này.');
   }
 
-  const outcome = await withSessionTransaction(db, lookup.session_id, () => {
+  const outcome = await withSessionTransaction(db, lookup.session_id, async (txSession) => {
     const nowIso = now.toISOString();
     const nowMs = now.getTime();
 
-    const reg = db
-      .prepare('SELECT * FROM registrations WHERE id = ?')
-      .get(registrationId);
+    const reg = await db
+      .collection('registrations')
+      .findOne({ id: Number(registrationId) }, txOpts(txSession));
 
     if (reg.status === 'EXPIRED') {
       return { expired: true };
@@ -1990,69 +2112,75 @@ export async function declineInvite(db, { registrationId, userId, now = new Date
     }
 
     if (nowMs > new Date(reg.invite_expires_at).getTime()) {
-      sweepSessionExpiredInvitesInTx(db, lookup.session_id, now);
+      await sweepSessionExpiredInvitesInTx(db, lookup.session_id, now, txSession);
       return { expired: true };
     }
 
     const declinedSeatNo = reg.seat_no;
 
-    db.prepare(
-      `UPDATE registrations
-       SET status = 'CANCELLED',
-           seat_no = NULL,
-           invite_expires_at = NULL,
-           cancelled_at = ?,
-           updated_at = ?
-       WHERE id = ?`
-    ).run(nowIso, nowIso, registrationId);
+    await db.collection('registrations').updateOne(
+      { id: Number(registrationId) },
+      {
+        $set: {
+          status: 'CANCELLED',
+          seat_no: null,
+          invite_expires_at: null,
+          cancelled_at: nowIso,
+          updated_at: nowIso,
+        },
+      },
+      txOpts(txSession)
+    );
 
-    db.prepare(
-      `INSERT INTO registration_history (
-        registration_id, session_id, user_id, old_status, new_status, actor_id, actor_type, reason, created_at
-      )
-      VALUES (?, ?, ?, 'INVITED', 'CANCELLED', ?, 'SV', 'Từ chối lời mời nhận chỗ', ?)`
-    ).run(registrationId, lookup.session_id, userId, userId, nowIso);
+    await insertHistoryInTx(db, txSession, {
+      registration_id: Number(registrationId),
+      session_id: lookup.session_id,
+      user_id: userId,
+      old_status: 'INVITED',
+      new_status: 'CANCELLED',
+      actor_id: userId,
+      actor_type: 'SV',
+      reason: 'Từ chối lời mời nhận chỗ',
+      created_at: nowIso,
+    });
 
-    const promoted = promoteWaitlistInTx(db, lookup.session_id, now);
-    db.prepare(
-      `UPDATE email_invitations
-       SET status = 'CANCELLED'
-       WHERE registration_id = ?`
-    ).run(registrationId);
+    const promoted = await promoteWaitlistInTx(db, lookup.session_id, now, txSession);
+    await db
+      .collection('email_invitations')
+      .updateMany(
+        { registration_id: Number(registrationId) },
+        { $set: { status: 'CANCELLED' } },
+        txOpts(txSession)
+      );
 
-    const svUser = db.prepare('SELECT full_name, email FROM users WHERE id = ?').get(userId);
-    const sessInfo = db
-      .prepare(
-        `SELECT s.label, s.capacity, s.seat_cols, w.title as workshop_title
-         FROM sessions s
-         JOIN workshops w ON w.id = s.workshop_id
-         WHERE s.id = ?`
-      )
-      .get(lookup.session_id);
-    const cols = sessInfo?.seat_cols || getDefaultGridCols(sessInfo?.capacity || 20);
+    const svUser = await db
+      .collection('users')
+      .findOne({ id: userId }, { projection: { full_name: 1, email: 1 }, ...txOpts(txSession) });
+    const session = await getSessionWithWorkshopInTx(db, lookup.session_id, txSession);
+    const cols = session?.seat_cols || getDefaultGridCols(session?.capacity || 20);
     const seatLabel = declinedSeatNo ? formatSeatCode(declinedSeatNo, cols) : null;
-    notifyOrganizersInTx(db, {
+    await notifyOrganizersInTx(db, txSession, {
       sessionId: lookup.session_id,
-      registrationId,
+      registrationId: Number(registrationId),
       type: 'INVITE_DECLINED',
       title: 'Sinh viên đã từ chối lời mời',
-      message: `${svUser?.full_name || 'Sinh viên'} (${svUser?.email || ''}) đã từ chối lời mời tham dự "${sessInfo?.label || ''}" (${sessInfo?.workshop_title || ''})${seatLabel ? ` (ghế ${seatLabel})` : ''}.`,
+      message: `${svUser?.full_name || 'Sinh viên'} (${svUser?.email || ''}) đã từ chối lời mời tham dự "${session?.label || ''}" (${session?.workshop_title || ''})${seatLabel ? ` (ghế ${seatLabel})` : ''}.`,
       nowIso,
     });
 
-    const updated = db
-      .prepare('SELECT * FROM registrations WHERE id = ?')
-      .get(registrationId);
+    const updated = await db
+      .collection('registrations')
+      .findOne({ id: Number(registrationId) }, txOpts(txSession));
 
-    return { expired: false, registration: updated, promotedCount: promoted.length };
+    return {
+      expired: false,
+      registration: stripMongoId(updated),
+      promotedCount: promoted.length,
+    };
   });
 
   if (outcome.expired) {
-    throw new AppError(
-      409,
-      'INVITE_EXPIRED',
-      'Lời mời đã hết hạn trước khi bạn từ chối.'
-    );
+    throw new AppError(409, 'INVITE_EXPIRED', 'Lời mời đã hết hạn trước khi bạn từ chối.');
   }
 
   return outcome;
@@ -2061,45 +2189,64 @@ export async function declineInvite(db, { registrationId, userId, now = new Date
 export async function listMyRegistrations(db, { userId, now = new Date() }) {
   await sweepAllAutomations(db, now);
 
-  const rows = db
-    .prepare(
-      `SELECT
-         r.*,
-         s.label as session_label,
-         s.start_at,
-         s.end_at,
-         s.reg_open_at,
-         s.reg_close_at,
-         s.location,
-         s.capacity,
-         s.seat_cols,
-         w.id as workshop_id,
-         w.title as workshop_title,
-         w.description as workshop_description,
-         w.speaker as workshop_speaker,
-         w.status as workshop_status
-       FROM registrations r
-       JOIN sessions s ON s.id = r.session_id
-       JOIN workshops w ON w.id = s.workshop_id
-       WHERE r.user_id = ?
-       ORDER BY
-         CASE r.status
-           WHEN 'INVITED' THEN 1
-           WHEN 'CONFIRMED' THEN 2
-           WHEN 'WAITLISTED' THEN 3
-           WHEN 'ATTENDED' THEN 4
-           WHEN 'NO_SHOW' THEN 5
-           WHEN 'EXPIRED' THEN 6
-           WHEN 'CANCELLED' THEN 7
-         END ASC,
-         r.created_at DESC`
-    )
-    .all(userId);
+  const regs = await db
+    .collection('registrations')
+    .find({ user_id: Number(userId) })
+    .toArray();
+  if (regs.length === 0) return [];
 
-  return rows.map((row) => {
-    const { phase, phaseLabel, displayStatus } = deriveSessionPhase(row, now);
+  const sessionIds = [...new Set(regs.map((r) => r.session_id))];
+  const sessions = await db
+    .collection('sessions')
+    .find({ id: { $in: sessionIds } })
+    .toArray();
+  const sessionMap = new Map(sessions.map((s) => [s.id, s]));
+
+  const workshopIds = [...new Set(sessions.map((s) => s.workshop_id))];
+  const workshops = await db
+    .collection('workshops')
+    .find({ id: { $in: workshopIds } })
+    .toArray();
+  const workshopMap = new Map(workshops.map((w) => [w.id, w]));
+
+  const statusOrder = {
+    INVITED: 1,
+    CONFIRMED: 2,
+    WAITLISTED: 3,
+    ATTENDED: 4,
+    NO_SHOW: 5,
+    EXPIRED: 6,
+    CANCELLED: 7,
+  };
+
+  regs.sort((a, b) => {
+    const diff = (statusOrder[a.status] || 99) - (statusOrder[b.status] || 99);
+    if (diff !== 0) return diff;
+    return String(b.created_at).localeCompare(String(a.created_at));
+  });
+
+  return regs.map((reg) => {
+    const session = sessionMap.get(reg.session_id) || {};
+    const workshop = workshopMap.get(session.workshop_id) || {};
+    const combined = {
+      ...stripMongoId(reg),
+      session_label: session.label,
+      start_at: session.start_at,
+      end_at: session.end_at,
+      reg_open_at: session.reg_open_at,
+      reg_close_at: session.reg_close_at,
+      location: session.location,
+      capacity: session.capacity,
+      seat_cols: session.seat_cols,
+      workshop_id: workshop.id,
+      workshop_title: workshop.title,
+      workshop_description: workshop.description,
+      workshop_speaker: workshop.speaker,
+      workshop_status: workshop.status,
+    };
+    const { phase, phaseLabel, displayStatus } = deriveSessionPhase(combined, now);
     return {
-      ...row,
+      ...combined,
       session_phase: phase,
       session_phase_label: phaseLabel,
       session_display_status: displayStatus,
@@ -2111,25 +2258,17 @@ export async function updateSession(
   db,
   { sessionId, actorId, patch, now = new Date() }
 ) {
-  return withSessionTransaction(db, sessionId, () => {
+  return withSessionTransaction(db, sessionId, async (txSession) => {
     const nowIso = now.toISOString();
 
-    const current = db
-      .prepare(
-        `SELECT s.*, w.title as workshop_title, w.status as workshop_status
-         FROM sessions s
-         JOIN workshops w ON w.id = s.workshop_id
-         WHERE s.id = ?`
-      )
-      .get(sessionId);
-
+    const current = await getSessionWithWorkshopInTx(db, sessionId, txSession);
     if (!current) {
       throw new AppError(404, 'SESSION_NOT_FOUND', 'Không tìm thấy ca workshop.');
     }
 
-    sweepSessionExpiredInvitesInTx(db, sessionId, now);
+    await sweepSessionExpiredInvitesInTx(db, sessionId, now, txSession);
 
-    const resolvedLookups = resolveSessionLookupFields(db, patch, current);
+    const resolvedLookups = await resolveSessionLookupFields(db, patch, current);
     const mergedInput = {
       label: resolvedLookups.label,
       location: resolvedLookups.location,
@@ -2150,23 +2289,17 @@ export async function updateSession(
 
     const validated = validateSessionFields(mergedInput);
 
-    const counts = db
-      .prepare(
-        `SELECT
-           SUM(CASE WHEN status IN ('CONFIRMED', 'ATTENDED', 'NO_SHOW') THEN 1 ELSE 0 END) as confirmed_seats,
-           SUM(CASE WHEN status = 'INVITED' THEN 1 ELSE 0 END) as invited_seats
-         FROM registrations
-         WHERE session_id = ?`
-      )
-      .get(sessionId);
-
-    const guestCount = db
-      .prepare('SELECT COUNT(*) as cnt FROM guest_seats WHERE session_id = ?')
-      .get(sessionId).cnt;
-
-    const confirmedSeats = Number(counts.confirmed_seats || 0);
-    const invitedSeats = Number(counts.invited_seats || 0);
-    const occupiedSeats = confirmedSeats + invitedSeats + guestCount;
+    const occupiedRegs = await db
+      .collection('registrations')
+      .countDocuments(
+        { session_id: Number(sessionId), status: { $in: ACTIVE_OCCUPIED_STATUSES } },
+        txOpts(txSession)
+      );
+    const guests = await db
+      .collection('guest_seats')
+      .find({ session_id: Number(sessionId) }, { projection: { seat_no: 1 }, ...txOpts(txSession) })
+      .toArray();
+    const occupiedSeats = occupiedRegs + guests.length;
 
     if (validated.capacity < occupiedSeats) {
       throw new AppError(
@@ -2176,10 +2309,8 @@ export async function updateSession(
       );
     }
 
-    const maxGuestSeat = db
-      .prepare('SELECT MAX(seat_no) as max_seat FROM guest_seats WHERE session_id = ?')
-      .get(sessionId).max_seat;
-    if (maxGuestSeat && validated.capacity < maxGuestSeat) {
+    const maxGuestSeat = guests.reduce((mx, g) => Math.max(mx, g.seat_no), 0);
+    if (maxGuestSeat > 0 && validated.capacity < maxGuestSeat) {
       throw new AppError(
         400,
         'CAPACITY_BELOW_GUEST_SEAT',
@@ -2216,49 +2347,45 @@ export async function updateSession(
       };
     }
 
-    db.prepare(
-      `UPDATE sessions
-       SET label = ?,
-           start_at = ?,
-           end_at = ?,
-           reg_open_at = ?,
-           reg_close_at = ?,
-           location = ?,
-           capacity = ?,
-           seat_rows = ?,
-           seat_cols = ?,
-           invite_window_minutes = ?,
-           attendance_finalized = CASE WHEN ? > ? THEN 0 ELSE attendance_finalized END,
-           updated_at = ?
-       WHERE id = ?`
-    ).run(
-      validated.label,
-      validated.start_at,
-      validated.end_at,
-      validated.reg_open_at,
-      validated.reg_close_at,
-      validated.location,
-      validated.capacity,
-      validated.seat_rows,
-      validated.seat_cols,
-      validated.invite_window_minutes,
-      validated.end_at,
-      nowIso,
-      nowIso,
-      sessionId
+    const nextFinalized =
+      validated.end_at > nowIso ? 0 : current.attendance_finalized;
+
+    await db.collection('sessions').updateOne(
+      { id: Number(sessionId) },
+      {
+        $set: {
+          ...validated,
+          attendance_finalized: nextFinalized,
+          updated_at: nowIso,
+        },
+      },
+      txOpts(txSession)
     );
 
     if (validated.capacity < current.capacity) {
-      compactSeatsAfterCapacityChangeInTx(db, sessionId, validated.capacity, nowIso);
+      await compactSeatsAfterCapacityChangeInTx(
+        db,
+        sessionId,
+        validated.capacity,
+        nowIso,
+        txSession
+      );
     }
 
-    const insertChangeStmt = db.prepare(`
-      INSERT INTO session_changes (session_id, field_name, old_value, new_value, changed_by, created_at)
-      VALUES (?, ?, ?, ?, ?, ?)
-    `);
-
     for (const ch of changes) {
-      insertChangeStmt.run(sessionId, ch.field, ch.oldVal, ch.newVal, actorId, nowIso);
+      await insertDoc(
+        db,
+        'session_changes',
+        {
+          session_id: Number(sessionId),
+          field_name: ch.field,
+          old_value: ch.oldVal,
+          new_value: ch.newVal,
+          changed_by: actorId,
+          created_at: nowIso,
+        },
+        txSession
+      );
     }
 
     const hardCutoffIso = new Date(
@@ -2268,15 +2395,17 @@ export async function updateSession(
       )
     ).toISOString();
 
-    db.prepare(
-      `UPDATE registrations
-       SET invite_expires_at = ?, updated_at = ?
-       WHERE session_id = ?
-         AND status = 'INVITED'
-         AND invite_expires_at > ?`
-    ).run(hardCutoffIso, nowIso, sessionId, hardCutoffIso);
+    await db.collection('registrations').updateMany(
+      {
+        session_id: Number(sessionId),
+        status: 'INVITED',
+        invite_expires_at: { $gt: hardCutoffIso },
+      },
+      { $set: { invite_expires_at: hardCutoffIso, updated_at: nowIso } },
+      txOpts(txSession)
+    );
 
-    sweepSessionExpiredInvitesInTx(db, sessionId, now);
+    await sweepSessionExpiredInvitesInTx(db, sessionId, now, txSession);
 
     const scheduleFieldsChanged = changes.filter((c) =>
       ['start_at', 'end_at', 'location'].includes(c.field)
@@ -2294,31 +2423,24 @@ export async function updateSession(
         return `Địa điểm: "${c.oldVal}" → "${c.newVal}"`;
       });
 
-      const recipients = db
-        .prepare(
-          `SELECT id, user_id
-           FROM registrations
-           WHERE session_id = ?
-             AND status IN ('CONFIRMED', 'INVITED')`
+      const recipients = await db
+        .collection('registrations')
+        .find(
+          { session_id: Number(sessionId), status: { $in: ['CONFIRMED', 'INVITED'] } },
+          { projection: { id: 1, user_id: 1 }, ...txOpts(txSession) }
         )
-        .all(sessionId);
-
-      const insertNotifStmt = db.prepare(`
-        INSERT INTO notifications (
-          user_id, session_id, registration_id, type, title, message, is_read, created_at
-        )
-        VALUES (?, ?, ?, 'SCHEDULE_CHANGED', ?, ?, 0, ?)
-      `);
+        .toArray();
 
       for (const rec of recipients) {
-        insertNotifStmt.run(
-          rec.user_id,
-          sessionId,
-          rec.id,
-          `Thay đổi lịch "${validated.label}"`,
-          `Thông tin "${validated.label}" (${current.workshop_title}) vừa được cập nhật: ${summaryParts.join(' | ')}.`,
-          nowIso
-        );
+        await insertNotificationInTx(db, txSession, {
+          user_id: rec.user_id,
+          session_id: Number(sessionId),
+          registration_id: rec.id,
+          type: 'SCHEDULE_CHANGED',
+          title: `Thay đổi lịch "${validated.label}"`,
+          message: `Thông tin "${validated.label}" (${current.workshop_title}) vừa được cập nhật: ${summaryParts.join(' | ')}.`,
+          created_at: nowIso,
+        });
         notifiedCount += 1;
       }
     }
@@ -2329,13 +2451,15 @@ export async function updateSession(
       validated.reg_close_at !== current.reg_close_at ||
       validated.start_at !== current.start_at
     ) {
-      promoted = promoteWaitlistInTx(db, sessionId, now);
+      promoted = await promoteWaitlistInTx(db, sessionId, now, txSession);
     }
 
-    const updatedSession = db.prepare('SELECT * FROM sessions WHERE id = ?').get(sessionId);
+    const updatedSession = await db
+      .collection('sessions')
+      .findOne({ id: Number(sessionId) }, txOpts(txSession));
 
     return {
-      session: updatedSession,
+      session: stripMongoId(updatedSession),
       changes,
       notifiedCount,
       promotedCount: promoted.length,
@@ -2344,64 +2468,77 @@ export async function updateSession(
 }
 
 export async function getSessionDetailForBtc(db, { sessionId, now = new Date() }) {
-  await withSessionTransaction(db, sessionId, () => {
-    sweepSessionExpiredInvitesInTx(db, sessionId, now);
-    sweepSessionEndedAttendanceInTx(db, sessionId, now);
+  await withSessionTransaction(db, sessionId, async (txSession) => {
+    await sweepSessionExpiredInvitesInTx(db, sessionId, now, txSession);
+    await sweepSessionEndedAttendanceInTx(db, sessionId, now, txSession);
   });
 
-  const session = db
-    .prepare(
-      `SELECT
-         s.*,
-         w.title as workshop_title,
-         w.description as workshop_description,
-         w.speaker as workshop_speaker,
-         w.status as workshop_status,
-         (SELECT COUNT(*) FROM guest_seats gs WHERE gs.session_id = s.id) as guest_count,
-         SUM(CASE WHEN r.status = 'CONFIRMED' THEN 1 ELSE 0 END) as confirmed_count,
-         SUM(CASE WHEN r.status = 'INVITED' THEN 1 ELSE 0 END) as invited_count,
-         SUM(CASE WHEN r.status = 'ATTENDED' THEN 1 ELSE 0 END) as attended_count,
-         SUM(CASE WHEN r.status = 'NO_SHOW' THEN 1 ELSE 0 END) as no_show_count,
-         SUM(CASE WHEN r.status = 'WAITLISTED' THEN 1 ELSE 0 END) as waitlisted_count,
-         SUM(CASE WHEN r.status = 'CANCELLED' THEN 1 ELSE 0 END) as cancelled_count,
-         SUM(CASE WHEN r.status = 'EXPIRED' THEN 1 ELSE 0 END) as expired_count
-       FROM sessions s
-       JOIN workshops w ON w.id = s.workshop_id
-       LEFT JOIN registrations r ON r.session_id = s.id
-       WHERE s.id = ?
-       GROUP BY s.id`
-    )
-    .get(sessionId);
-
+  const session = await getSessionWithWorkshopInTx(db, sessionId);
   if (!session) {
     throw new AppError(404, 'SESSION_NOT_FOUND', 'Không tìm thấy ca workshop.');
   }
 
-  const enrichedSession = enrichSessionMetrics(session, now);
+  const [
+    guestSeatsRaw,
+    allRegsRaw,
+    changesRaw,
+    historyRaw,
+    emailInvitesRaw,
+  ] = await Promise.all([
+    db.collection('guest_seats').find({ session_id: Number(sessionId) }).sort({ seat_no: 1 }).toArray(),
+    db.collection('registrations').find({ session_id: Number(sessionId) }).sort({ created_at: 1, id: 1 }).toArray(),
+    db.collection('session_changes').find({ session_id: Number(sessionId) }).sort({ created_at: -1, id: -1 }).toArray(),
+    db.collection('registration_history').find({ session_id: Number(sessionId) }).sort({ created_at: -1, id: -1 }).limit(200).toArray(),
+    db.collection('email_invitations').find({ session_id: Number(sessionId) }).sort({ created_at: -1, id: -1 }).toArray(),
+  ]);
 
-  const guestSeats = db
-    .prepare(
-      `SELECT gs.*, u.full_name as creator_name
-       FROM guest_seats gs
-       LEFT JOIN users u ON u.id = gs.created_by
-       WHERE gs.session_id = ?
-       ORDER BY gs.seat_no ASC`
-    )
-    .all(sessionId);
+  const userIds = new Set();
+  for (const g of guestSeatsRaw) if (g.created_by) userIds.add(g.created_by);
+  for (const r of allRegsRaw) userIds.add(r.user_id);
+  for (const sc of changesRaw) userIds.add(sc.changed_by);
+  for (const rh of historyRaw) {
+    userIds.add(rh.user_id);
+    if (rh.actor_id) userIds.add(rh.actor_id);
+  }
+  for (const ei of emailInvitesRaw) if (ei.user_id) userIds.add(ei.user_id);
 
-  const allRegistrations = db
-    .prepare(
-      `SELECT
-         r.*,
-         u.full_name,
-         u.email,
-         u.student_code
-       FROM registrations r
-       JOIN users u ON u.id = r.user_id
-       WHERE r.session_id = ?
-       ORDER BY r.created_at ASC, r.id ASC`
-    )
-    .all(sessionId);
+  const usersList =
+    userIds.size > 0
+      ? await db
+          .collection('users')
+          .find(
+            { id: { $in: [...userIds] } },
+            { projection: { id: 1, full_name: 1, email: 1, student_code: 1 } }
+          )
+          .toArray()
+      : [];
+  const userMap = new Map(usersList.map((u) => [u.id, u]));
+  const regMap = new Map(allRegsRaw.map((r) => [r.id, r]));
+
+  const counts = summarizeSessionRegistrations(allRegsRaw);
+  const enrichedSession = enrichSessionMetrics(
+    {
+      ...session,
+      guest_count: guestSeatsRaw.length,
+      ...counts,
+    },
+    now
+  );
+
+  const guestSeats = guestSeatsRaw.map((gs) => ({
+    ...stripMongoId(gs),
+    creator_name: gs.created_by ? userMap.get(gs.created_by)?.full_name || null : null,
+  }));
+
+  const allRegistrations = allRegsRaw.map((r) => {
+    const u = userMap.get(r.user_id) || {};
+    return {
+      ...stripMongoId(r),
+      full_name: u.full_name || '',
+      email: u.email || '',
+      student_code: u.student_code ?? null,
+    };
+  });
 
   const confirmedGroup = allRegistrations.filter((r) =>
     ['CONFIRMED', 'ATTENDED', 'NO_SHOW'].includes(r.status)
@@ -2414,7 +2551,6 @@ export async function getSessionDetailForBtc(db, { sessionId, now = new Date() }
     .filter((r) => ['CANCELLED', 'EXPIRED'].includes(r.status))
     .reverse();
 
-  const totalRegistrations = allRegistrations.length;
   const seatHoldersCount = confirmedGroup.length;
   const attendedCount = enrichedSession.attended_count;
   const noShowCount = enrichedSession.no_show_count;
@@ -2428,47 +2564,33 @@ export async function getSessionDetailForBtc(db, { sessionId, now = new Date() }
       ? Number(((attendedCount / seatHoldersCount) * 100).toFixed(1))
       : 0;
 
-  const sessionChanges = db
-    .prepare(
-      `SELECT sc.*, u.full_name as actor_name
-       FROM session_changes sc
-       JOIN users u ON u.id = sc.changed_by
-       WHERE sc.session_id = ?
-       ORDER BY sc.created_at DESC, sc.id DESC`
-    )
-    .all(sessionId);
+  const sessionChanges = changesRaw.map((sc) => ({
+    ...stripMongoId(sc),
+    actor_name: userMap.get(sc.changed_by)?.full_name || '',
+  }));
 
-  const registrationHistory = db
-    .prepare(
-      `SELECT
-         rh.*,
-         u.full_name as student_name,
-         u.student_code,
-         actor.full_name as actor_name
-       FROM registration_history rh
-       JOIN users u ON u.id = rh.user_id
-       LEFT JOIN users actor ON actor.id = rh.actor_id
-       WHERE rh.session_id = ?
-       ORDER BY rh.created_at DESC, rh.id DESC
-       LIMIT 200`
-    )
-    .all(sessionId);
+  const registrationHistory = historyRaw.map((rh) => {
+    const stu = userMap.get(rh.user_id) || {};
+    const actor = rh.actor_id ? userMap.get(rh.actor_id) : null;
+    return {
+      ...stripMongoId(rh),
+      student_name: stu.full_name || '',
+      student_code: stu.student_code ?? null,
+      actor_name: actor?.full_name || null,
+    };
+  });
 
-  const emailInvitations = db
-    .prepare(
-      `SELECT
-         ei.*,
-         u.full_name,
-         u.student_code,
-         r.status as registration_status,
-         r.seat_no as registration_seat_no
-       FROM email_invitations ei
-       LEFT JOIN users u ON u.id = ei.user_id
-       LEFT JOIN registrations r ON r.id = ei.registration_id
-       WHERE ei.session_id = ?
-       ORDER BY ei.created_at DESC, ei.id DESC`
-    )
-    .all(sessionId);
+  const emailInvitations = emailInvitesRaw.map((ei) => {
+    const stu = ei.user_id ? userMap.get(ei.user_id) : null;
+    const reg = ei.registration_id ? regMap.get(ei.registration_id) : null;
+    return {
+      ...stripMongoId(ei),
+      full_name: stu?.full_name || null,
+      student_code: stu?.student_code ?? null,
+      registration_status: reg?.status || null,
+      registration_seat_no: reg?.seat_no ?? null,
+    };
+  });
 
   return {
     session: enrichedSession,
@@ -2489,7 +2611,7 @@ export async function getSessionDetailForBtc(db, { sessionId, now = new Date() }
       unchecked: uncheckedCount,
     },
     statistics: {
-      total_registrations: totalRegistrations,
+      total_registrations: allRegistrations.length,
       seat_holders: seatHoldersCount,
       attended: attendedCount,
       no_show: noShowCount,
@@ -2519,10 +2641,12 @@ export async function markAttendance(
     );
   }
 
-  return withSessionTransaction(db, sessionId, () => {
+  return withSessionTransaction(db, sessionId, async (txSession) => {
     const nowIso = now.toISOString();
 
-    const session = db.prepare('SELECT * FROM sessions WHERE id = ?').get(sessionId);
+    const session = await db
+      .collection('sessions')
+      .findOne({ id: Number(sessionId) }, txOpts(txSession));
     if (!session) {
       throw new AppError(404, 'SESSION_NOT_FOUND', 'Không tìm thấy ca workshop.');
     }
@@ -2535,9 +2659,12 @@ export async function markAttendance(
       );
     }
 
-    const reg = db
-      .prepare('SELECT * FROM registrations WHERE id = ? AND session_id = ?')
-      .get(registrationId, sessionId);
+    const reg = await db
+      .collection('registrations')
+      .findOne(
+        { id: Number(registrationId), session_id: Number(sessionId) },
+        txOpts(txSession)
+      );
 
     if (!reg) {
       throw new AppError(
@@ -2564,19 +2691,17 @@ export async function markAttendance(
     }
 
     if (reg.status === status) {
-      return reg;
+      return stripMongoId(reg);
     }
 
     const oldStatus = reg.status;
     const attendedAt = status === 'ATTENDED' ? nowIso : null;
 
-    db.prepare(
-      `UPDATE registrations
-       SET status = ?,
-           attended_at = ?,
-           updated_at = ?
-       WHERE id = ?`
-    ).run(status, attendedAt, nowIso, registrationId);
+    await db.collection('registrations').updateOne(
+      { id: Number(registrationId) },
+      { $set: { status, attended_at: attendedAt, updated_at: nowIso } },
+      txOpts(txSession)
+    );
 
     const reasonText =
       status === 'ATTENDED'
@@ -2585,23 +2710,22 @@ export async function markAttendance(
         ? 'Đánh dấu vắng mặt'
         : 'Hoàn tác trạng thái điểm danh';
 
-    db.prepare(
-      `INSERT INTO registration_history (
-        registration_id, session_id, user_id, old_status, new_status, actor_id, actor_type, reason, created_at
-      )
-      VALUES (?, ?, ?, ?, ?, ?, 'BTC', ?, ?)`
-    ).run(
-      registrationId,
-      sessionId,
-      reg.user_id,
-      oldStatus,
-      status,
-      actorId,
-      reasonText,
-      nowIso
-    );
+    await insertHistoryInTx(db, txSession, {
+      registration_id: Number(registrationId),
+      session_id: Number(sessionId),
+      user_id: reg.user_id,
+      old_status: oldStatus,
+      new_status: status,
+      actor_id: actorId,
+      actor_type: 'BTC',
+      reason: reasonText,
+      created_at: nowIso,
+    });
 
-    return db.prepare('SELECT * FROM registrations WHERE id = ?').get(registrationId);
+    const updated = await db
+      .collection('registrations')
+      .findOne({ id: Number(registrationId) }, txOpts(txSession));
+    return stripMongoId(updated);
   });
 }
 
@@ -2609,9 +2733,11 @@ export async function finalizeSessionAttendance(
   db,
   { sessionId, actorId, now = new Date() }
 ) {
-  return withSessionTransaction(db, sessionId, () => {
+  return withSessionTransaction(db, sessionId, async (txSession) => {
     const nowIso = now.toISOString();
-    const session = db.prepare('SELECT * FROM sessions WHERE id = ?').get(sessionId);
+    const session = await db
+      .collection('sessions')
+      .findOne({ id: Number(sessionId) }, txOpts(txSession));
     if (!session) {
       throw new AppError(404, 'SESSION_NOT_FOUND', 'Không tìm thấy ca workshop.');
     }
@@ -2624,95 +2750,113 @@ export async function finalizeSessionAttendance(
       );
     }
 
-    const lingeringInvites = db
-      .prepare(
-        `SELECT id, user_id FROM registrations WHERE session_id = ? AND status = 'INVITED'`
+    const lingeringInvites = await db
+      .collection('registrations')
+      .find(
+        { session_id: Number(sessionId), status: 'INVITED' },
+        { projection: { id: 1, user_id: 1 }, ...txOpts(txSession) }
       )
-      .all(sessionId);
+      .toArray();
 
     for (const inv of lingeringInvites) {
-      db.prepare(
-        `UPDATE registrations SET status = 'EXPIRED', seat_no = NULL, invite_expires_at = NULL, updated_at = ? WHERE id = ?`
-      ).run(nowIso, inv.id);
-      db.prepare(
-        `INSERT INTO registration_history (
-          registration_id, session_id, user_id, old_status, new_status, actor_id, actor_type, reason, created_at
-        )
-        VALUES (?, ?, ?, 'INVITED', 'EXPIRED', ?, 'BTC', 'Thu hồi lời mời chưa xác nhận khi chốt danh sách', ?)`
-      ).run(inv.id, sessionId, inv.user_id, actorId, nowIso);
+      await db.collection('registrations').updateOne(
+        { id: inv.id },
+        {
+          $set: {
+            status: 'EXPIRED',
+            seat_no: null,
+            invite_expires_at: null,
+            updated_at: nowIso,
+          },
+        },
+        txOpts(txSession)
+      );
+      await db
+        .collection('email_invitations')
+        .updateMany(
+          { registration_id: inv.id, status: 'SENT' },
+          { $set: { status: 'EXPIRED' } },
+          txOpts(txSession)
+        );
+      await insertHistoryInTx(db, txSession, {
+        registration_id: inv.id,
+        session_id: Number(sessionId),
+        user_id: inv.user_id,
+        old_status: 'INVITED',
+        new_status: 'EXPIRED',
+        actor_id: actorId,
+        actor_type: 'BTC',
+        reason: 'Thu hồi lời mời chưa xác nhận khi chốt danh sách',
+        created_at: nowIso,
+      });
     }
 
-    const unchecked = db
-      .prepare(
-        `SELECT id, user_id FROM registrations WHERE session_id = ? AND status = 'CONFIRMED'`
+    const unchecked = await db
+      .collection('registrations')
+      .find(
+        { session_id: Number(sessionId), status: 'CONFIRMED' },
+        { projection: { id: 1, user_id: 1 }, ...txOpts(txSession) }
       )
-      .all(sessionId);
-
-    const markNoShowStmt = db.prepare(
-      `UPDATE registrations SET status = 'NO_SHOW', updated_at = ? WHERE id = ?`
-    );
-    const historyStmt = db.prepare(`
-      INSERT INTO registration_history (
-        registration_id, session_id, user_id, old_status, new_status, actor_id, actor_type, reason, created_at
-      )
-      VALUES (?, ?, ?, 'CONFIRMED', 'NO_SHOW', ?, 'BTC', 'Chốt danh sách vắng mặt', ?)
-    `);
+      .toArray();
 
     for (const row of unchecked) {
-      markNoShowStmt.run(nowIso, row.id);
-      historyStmt.run(row.id, sessionId, row.user_id, actorId, nowIso);
+      await db
+        .collection('registrations')
+        .updateOne(
+          { id: row.id },
+          { $set: { status: 'NO_SHOW', updated_at: nowIso } },
+          txOpts(txSession)
+        );
+      await insertHistoryInTx(db, txSession, {
+        registration_id: row.id,
+        session_id: Number(sessionId),
+        user_id: row.user_id,
+        old_status: 'CONFIRMED',
+        new_status: 'NO_SHOW',
+        actor_id: actorId,
+        actor_type: 'BTC',
+        reason: 'Chốt danh sách vắng mặt',
+        created_at: nowIso,
+      });
     }
 
-    db.prepare(
-      `UPDATE sessions SET attendance_finalized = 1, updated_at = ? WHERE id = ?`
-    ).run(nowIso, sessionId);
+    await db
+      .collection('sessions')
+      .updateOne(
+        { id: Number(sessionId) },
+        { $set: { attendance_finalized: 1, updated_at: nowIso } },
+        txOpts(txSession)
+      );
 
-    return {
-      markedNoShowCount: unchecked.length,
-    };
+    return { markedNoShowCount: unchecked.length };
   });
 }
 
 export async function getAllSessionsStatistics(db, { now = new Date() } = {}) {
   await sweepAllAutomations(db, now);
 
-  const rows = db
-    .prepare(
-      `SELECT
-         s.id as session_id,
-         s.label as session_label,
-         s.start_at,
-         s.end_at,
-         s.location,
-         s.capacity,
-         s.attendance_finalized,
-         w.id as workshop_id,
-         w.title as workshop_title,
-         COUNT(r.id) as total_registrations,
-         SUM(CASE WHEN r.status = 'CONFIRMED' THEN 1 ELSE 0 END) as confirmed_count,
-         SUM(CASE WHEN r.status = 'INVITED' THEN 1 ELSE 0 END) as invited_count,
-         SUM(CASE WHEN r.status = 'WAITLISTED' THEN 1 ELSE 0 END) as waitlisted_count,
-         SUM(CASE WHEN r.status = 'ATTENDED' THEN 1 ELSE 0 END) as attended_count,
-         SUM(CASE WHEN r.status = 'NO_SHOW' THEN 1 ELSE 0 END) as no_show_count,
-         SUM(CASE WHEN r.status = 'CANCELLED' THEN 1 ELSE 0 END) as cancelled_count,
-         SUM(CASE WHEN r.status = 'EXPIRED' THEN 1 ELSE 0 END) as expired_count
-       FROM sessions s
-       JOIN workshops w ON w.id = s.workshop_id
-       LEFT JOIN registrations r ON r.session_id = s.id
-       GROUP BY s.id
-       ORDER BY s.start_at DESC, s.id DESC`
-    )
-    .all();
+  const [sessions, workshops, regs] = await Promise.all([
+    db.collection('sessions').find({}).sort({ start_at: -1, id: -1 }).toArray(),
+    db.collection('workshops').find({}, { projection: { id: 1, title: 1 } }).toArray(),
+    db.collection('registrations').find({}, { projection: { session_id: 1, status: 1 } }).toArray(),
+  ]);
 
-  return rows.map((row) => {
-    const confirmed = Number(row.confirmed_count || 0);
-    const attended = Number(row.attended_count || 0);
-    const noShow = Number(row.no_show_count || 0);
-    const cancelled = Number(row.cancelled_count || 0);
-    const expired = Number(row.expired_count || 0);
-    const waitlisted = Number(row.waitlisted_count || 0);
-    const invited = Number(row.invited_count || 0);
-    const totalRegistrations = Number(row.total_registrations || 0);
+  const wsMap = new Map(workshops.map((w) => [w.id, w.title]));
+  const regsBySession = new Map();
+  for (const r of regs) {
+    if (!regsBySession.has(r.session_id)) regsBySession.set(r.session_id, []);
+    regsBySession.get(r.session_id).push(r);
+  }
+
+  return sessions.map((s) => {
+    const counts = summarizeSessionRegistrations(regsBySession.get(s.id) || []);
+    const confirmed = counts.confirmed_count;
+    const attended = counts.attended_count;
+    const noShow = counts.no_show_count;
+    const cancelled = counts.cancelled_count;
+    const expired = counts.expired_count;
+    const waitlisted = counts.waitlisted_count;
+    const invited = counts.invited_count;
 
     const seatHolders = confirmed + attended + noShow;
     const cancelledOrExpired = cancelled + expired;
@@ -2721,16 +2865,16 @@ export async function getAllSessionsStatistics(db, { now = new Date() } = {}) {
       seatHolders > 0 ? Number(((attended / seatHolders) * 100).toFixed(1)) : 0;
 
     return {
-      session_id: row.session_id,
-      session_label: row.session_label,
-      workshop_id: row.workshop_id,
-      workshop_title: row.workshop_title,
-      start_at: row.start_at,
-      end_at: row.end_at,
-      location: row.location,
-      capacity: row.capacity,
-      attendance_finalized: row.attendance_finalized,
-      total_registrations: totalRegistrations,
+      session_id: s.id,
+      session_label: s.label,
+      workshop_id: s.workshop_id,
+      workshop_title: wsMap.get(s.workshop_id) || '',
+      start_at: s.start_at,
+      end_at: s.end_at,
+      location: s.location,
+      capacity: s.capacity,
+      attendance_finalized: s.attendance_finalized,
+      total_registrations: counts.total_registrations,
       seat_holders: seatHolders,
       confirmed,
       invited,
@@ -2746,17 +2890,17 @@ export async function getAllSessionsStatistics(db, { now = new Date() } = {}) {
   });
 }
 
-export function listSessionTypes(db, { includeInactive = false } = {}) {
-  return db
-    .prepare(
-      includeInactive
-        ? 'SELECT * FROM session_types ORDER BY id ASC'
-        : 'SELECT * FROM session_types WHERE active = 1 ORDER BY id ASC'
-    )
-    .all();
+export async function listSessionTypes(db, { includeInactive = false } = {}) {
+  const filter = includeInactive ? {} : { active: 1 };
+  const rows = await db
+    .collection('session_types')
+    .find(filter)
+    .sort({ id: 1 })
+    .toArray();
+  return stripMongoIds(rows);
 }
 
-export function createSessionType(db, { name }) {
+export async function createSessionType(db, { name }) {
   const clean =
     name !== undefined && name !== null ? String(name).trim().replace(/\s+/g, ' ') : '';
   if (!clean || clean.length < 2 || clean.length > 100 || !SPEAKER_LETTER_REGEX.test(clean)) {
@@ -2767,22 +2911,17 @@ export function createSessionType(db, { name }) {
     );
   }
   try {
-    const res = db
-      .prepare('INSERT INTO session_types (name, active) VALUES (?, 1)')
-      .run(clean);
-    return db
-      .prepare('SELECT * FROM session_types WHERE id = ?')
-      .get(Number(res.lastInsertRowid));
+    return await insertDoc(db, 'session_types', { name: clean, active: 1 });
   } catch (err) {
-    if (String(err?.message || '').includes('UNIQUE')) {
+    if (isDuplicateKeyError(err)) {
       throw new AppError(409, 'DUPLICATE_SESSION_TYPE', 'Tên ca này đã tồn tại.');
     }
     throw err;
   }
 }
 
-export function updateSessionType(db, { id, name, active }) {
-  const existing = db.prepare('SELECT * FROM session_types WHERE id = ?').get(id);
+export async function updateSessionType(db, { id, name, active }) {
+  const existing = await db.collection('session_types').findOne({ id: Number(id) });
   if (!existing) {
     throw new AppError(404, 'SESSION_TYPE_NOT_FOUND', 'Không tìm thấy loại ca.');
   }
@@ -2802,31 +2941,31 @@ export function updateSessionType(db, { id, name, active }) {
   }
   const nextActive = active !== undefined ? (active ? 1 : 0) : existing.active;
   try {
-    db.prepare('UPDATE session_types SET name = ?, active = ? WHERE id = ?').run(
-      nextName,
-      nextActive,
-      id
+    await db
+      .collection('session_types')
+      .updateOne({ id: Number(id) }, { $set: { name: nextName, active: nextActive } });
+    return stripMongoId(
+      await db.collection('session_types').findOne({ id: Number(id) })
     );
-    return db.prepare('SELECT * FROM session_types WHERE id = ?').get(id);
   } catch (err) {
-    if (String(err?.message || '').includes('UNIQUE')) {
+    if (isDuplicateKeyError(err)) {
       throw new AppError(409, 'DUPLICATE_SESSION_TYPE', 'Tên ca này đã tồn tại.');
     }
     throw err;
   }
 }
 
-export function listLocations(db, { includeInactive = false } = {}) {
-  return db
-    .prepare(
-      includeInactive
-        ? 'SELECT * FROM locations ORDER BY id ASC'
-        : 'SELECT * FROM locations WHERE active = 1 ORDER BY id ASC'
-    )
-    .all();
+export async function listLocations(db, { includeInactive = false } = {}) {
+  const filter = includeInactive ? {} : { active: 1 };
+  const rows = await db
+    .collection('locations')
+    .find(filter)
+    .sort({ id: 1 })
+    .toArray();
+  return stripMongoIds(rows);
 }
 
-export function createLocation(db, { name, capacity_hint = null }) {
+export async function createLocation(db, { name, capacity_hint = null }) {
   const clean =
     name !== undefined && name !== null ? String(name).trim().replace(/\s+/g, ' ') : '';
   if (!clean || clean.length < 2 || clean.length > 120 || !SPEAKER_LETTER_REGEX.test(clean)) {
@@ -2848,22 +2987,21 @@ export function createLocation(db, { name, capacity_hint = null }) {
     );
   }
   try {
-    const res = db
-      .prepare('INSERT INTO locations (name, capacity_hint, active) VALUES (?, ?, 1)')
-      .run(clean, hint);
-    return db
-      .prepare('SELECT * FROM locations WHERE id = ?')
-      .get(Number(res.lastInsertRowid));
+    return await insertDoc(db, 'locations', {
+      name: clean,
+      capacity_hint: hint,
+      active: 1,
+    });
   } catch (err) {
-    if (String(err?.message || '').includes('UNIQUE')) {
+    if (isDuplicateKeyError(err)) {
       throw new AppError(409, 'DUPLICATE_LOCATION', 'Địa điểm này đã tồn tại.');
     }
     throw err;
   }
 }
 
-export function updateLocation(db, { id, name, capacity_hint, active }) {
-  const existing = db.prepare('SELECT * FROM locations WHERE id = ?').get(id);
+export async function updateLocation(db, { id, name, capacity_hint, active }) {
+  const existing = await db.collection('locations').findOne({ id: Number(id) });
   if (!existing) {
     throw new AppError(404, 'LOCATION_NOT_FOUND', 'Không tìm thấy địa điểm.');
   }
@@ -2899,72 +3037,87 @@ export function updateLocation(db, { id, name, capacity_hint, active }) {
   }
   const nextActive = active !== undefined ? (active ? 1 : 0) : existing.active;
   try {
-    db.prepare(
-      'UPDATE locations SET name = ?, capacity_hint = ?, active = ? WHERE id = ?'
-    ).run(nextName, nextHint, nextActive, id);
-    return db.prepare('SELECT * FROM locations WHERE id = ?').get(id);
+    await db
+      .collection('locations')
+      .updateOne(
+        { id: Number(id) },
+        { $set: { name: nextName, capacity_hint: nextHint, active: nextActive } }
+      );
+    return stripMongoId(
+      await db.collection('locations').findOne({ id: Number(id) })
+    );
   } catch (err) {
-    if (String(err?.message || '').includes('UNIQUE')) {
+    if (isDuplicateKeyError(err)) {
       throw new AppError(409, 'DUPLICATE_LOCATION', 'Địa điểm này đã tồn tại.');
     }
     throw err;
   }
 }
 
-export function suggestStudentsForInvite(db, { query = '', sessionId = null } = {}) {
-  const cleanQ = String(query || '').trim().toLowerCase();
-  const like = `%${cleanQ}%`;
+function escapeRegex(str) {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
 
-  const students = cleanQ
-    ? db
-        .prepare(
-          `SELECT id, full_name, email, student_code
-           FROM users
-           WHERE role = 'SV'
-             AND (
-               LOWER(email) LIKE ?
-               OR LOWER(full_name) LIKE ?
-               OR LOWER(COALESCE(student_code, '')) LIKE ?
-             )
-           ORDER BY
-             CASE WHEN LOWER(email) LIKE ? THEN 0 ELSE 1 END ASC,
-             full_name ASC
-           LIMIT 8`
-        )
-        .all(like, like, like, `${cleanQ}%`)
-    : db
-        .prepare(
-          `SELECT id, full_name, email, student_code
-           FROM users
-           WHERE role = 'SV'
-           ORDER BY id ASC
-           LIMIT 8`
-        )
-        .all();
+export async function suggestStudentsForInvite(db, { query = '', sessionId = null } = {}) {
+  const cleanQ = String(query || '').trim().toLowerCase();
+
+  let students;
+  if (cleanQ) {
+    const regex = new RegExp(escapeRegex(cleanQ), 'i');
+    const matched = await db
+      .collection('users')
+      .find(
+        {
+          role: 'SV',
+          $or: [{ email: regex }, { full_name: regex }, { student_code: regex }],
+        },
+        { projection: { _id: 0, id: 1, full_name: 1, email: 1, student_code: 1 } }
+      )
+      .toArray();
+    matched.sort((a, b) => {
+      const aStarts = a.email.toLowerCase().startsWith(cleanQ) ? 0 : 1;
+      const bStarts = b.email.toLowerCase().startsWith(cleanQ) ? 0 : 1;
+      if (aStarts !== bStarts) return aStarts - bStarts;
+      return a.full_name.localeCompare(b.full_name, 'vi');
+    });
+    students = matched.slice(0, 8);
+  } else {
+    students = await db
+      .collection('users')
+      .find(
+        { role: 'SV' },
+        { projection: { _id: 0, id: 1, full_name: 1, email: 1, student_code: 1 } }
+      )
+      .sort({ id: 1 })
+      .limit(8)
+      .toArray();
+  }
 
   if (!sessionId) {
     return students.map((s) => ({ ...s, session_status: null }));
   }
 
-  const regRows = db
-    .prepare(
-      `SELECT user_id, status
-       FROM registrations
-       WHERE session_id = ?
-         AND status IN ('CONFIRMED', 'INVITED', 'WAITLISTED', 'ATTENDED', 'NO_SHOW')`
-    )
-    .all(sessionId);
-  const regMap = new Map(regRows.map((r) => [r.user_id, r.status]));
+  const [regRows, emailRows] = await Promise.all([
+    db
+      .collection('registrations')
+      .find(
+        { session_id: Number(sessionId), status: { $in: ACTIVE_REG_STATUSES } },
+        { projection: { user_id: 1, status: 1 } }
+      )
+      .toArray(),
+    db
+      .collection('email_invitations')
+      .find(
+        { session_id: Number(sessionId), status: { $in: ['SENT', 'ACCEPTED'] } },
+        { projection: { email_lower: 1, email: 1, status: 1 } }
+      )
+      .toArray(),
+  ]);
 
-  const emailRows = db
-    .prepare(
-      `SELECT LOWER(email) as email, status
-       FROM email_invitations
-       WHERE session_id = ?
-         AND status IN ('SENT', 'ACCEPTED')`
-    )
-    .all(sessionId);
-  const emailMap = new Map(emailRows.map((e) => [e.email, e.status]));
+  const regMap = new Map(regRows.map((r) => [r.user_id, r.status]));
+  const emailMap = new Map(
+    emailRows.map((e) => [e.email_lower || e.email.toLowerCase(), e.status])
+  );
 
   return students.map((s) => ({
     ...s,
@@ -2972,11 +3125,42 @@ export function suggestStudentsForInvite(db, { query = '', sessionId = null } = 
   }));
 }
 
+async function getHydratedInvitation(db, inviteId, txSession = null) {
+  const ei = await db
+    .collection('email_invitations')
+    .findOne({ id: Number(inviteId) }, txOpts(txSession));
+  if (!ei) return null;
+  const stu = ei.user_id
+    ? await db
+        .collection('users')
+        .findOne(
+          { id: ei.user_id },
+          { projection: { full_name: 1, student_code: 1 }, ...txOpts(txSession) }
+        )
+    : null;
+  const reg = ei.registration_id
+    ? await db
+        .collection('registrations')
+        .findOne(
+          { id: ei.registration_id },
+          { projection: { status: 1, seat_no: 1 }, ...txOpts(txSession) }
+        )
+    : null;
+  return {
+    ...stripMongoId(ei),
+    full_name: stu?.full_name || null,
+    student_code: stu?.student_code ?? null,
+    registration_status: reg?.status || null,
+    registration_seat_no: reg?.seat_no ?? null,
+  };
+}
+
 export async function inviteByEmail(
   db,
   { sessionId, email, seatNo = null, actorId, now = new Date() }
 ) {
-  const cleanEmail = email !== undefined && email !== null ? String(email).trim().toLowerCase() : '';
+  const cleanEmail =
+    email !== undefined && email !== null ? String(email).trim().toLowerCase() : '';
   if (
     !cleanEmail ||
     cleanEmail.length > 254 ||
@@ -2995,19 +3179,11 @@ export async function inviteByEmail(
     requestedSeatNo = parsedSeat;
   }
 
-  return withSessionTransaction(db, sessionId, () => {
+  return withSessionTransaction(db, sessionId, async (txSession) => {
     const nowIso = now.toISOString();
     const nowMs = now.getTime();
 
-    const session = db
-      .prepare(
-        `SELECT s.*, w.title as workshop_title, w.status as workshop_status
-         FROM sessions s
-         JOIN workshops w ON w.id = s.workshop_id
-         WHERE s.id = ?`
-      )
-      .get(sessionId);
-
+    const session = await getSessionWithWorkshopInTx(db, sessionId, txSession);
     if (!session) {
       throw new AppError(404, 'SESSION_NOT_FOUND', 'Không tìm thấy ca workshop.');
     }
@@ -3030,15 +3206,18 @@ export async function inviteByEmail(
       );
     }
 
-    sweepSessionExpiredInvitesInTx(db, sessionId, now);
+    await sweepSessionExpiredInvitesInTx(db, sessionId, now, txSession);
 
-    const existingEmailInvite = db
-      .prepare('SELECT * FROM email_invitations WHERE session_id = ? AND LOWER(email) = ?')
-      .get(sessionId, cleanEmail);
+    const existingEmailInvite = await db
+      .collection('email_invitations')
+      .findOne({ session_id: Number(sessionId), email_lower: cleanEmail }, txOpts(txSession));
 
-    const targetUser = db
-      .prepare('SELECT id, full_name, email, role, student_code FROM users WHERE LOWER(email) = ?')
-      .get(cleanEmail);
+    const targetUser = await db
+      .collection('users')
+      .findOne(
+        { email_lower: cleanEmail },
+        { projection: { id: 1, full_name: 1, email: 1, role: 1, student_code: 1 }, ...txOpts(txSession) }
+      );
 
     if (targetUser && targetUser.role !== 'SV') {
       throw new AppError(
@@ -3050,10 +3229,13 @@ export async function inviteByEmail(
 
     if (existingEmailInvite) {
       const linkedReg = existingEmailInvite.registration_id
-        ? db.prepare('SELECT * FROM registrations WHERE id = ?').get(existingEmailInvite.registration_id)
+        ? await db
+            .collection('registrations')
+            .findOne({ id: existingEmailInvite.registration_id }, txOpts(txSession))
         : null;
       const isPendingInvite =
-        existingEmailInvite.status === 'SENT' && (!linkedReg || linkedReg.status === 'INVITED');
+        existingEmailInvite.status === 'SENT' &&
+        (!linkedReg || linkedReg.status === 'INVITED');
       const isActiveAccepted =
         existingEmailInvite.status === 'ACCEPTED' &&
         linkedReg &&
@@ -3067,27 +3249,28 @@ export async function inviteByEmail(
       }
     }
 
-    const guestSet = getGuestSeatSetInTx(db, sessionId);
-    const usedSeatRows = db
-      .prepare(
-        `SELECT seat_no
-         FROM registrations
-         WHERE session_id = ?
-           AND status IN ('CONFIRMED', 'INVITED', 'ATTENDED', 'NO_SHOW')`
+    const guestSet = await getGuestSeatSetInTx(db, sessionId, txSession);
+    const usedSeatRows = await db
+      .collection('registrations')
+      .find(
+        { session_id: Number(sessionId), status: { $in: ACTIVE_OCCUPIED_STATUSES } },
+        { projection: { seat_no: 1 }, ...txOpts(txSession) }
       )
-      .all(sessionId);
+      .toArray();
     const usedSeats = new Set(usedSeatRows.map((r) => r.seat_no).filter(Boolean));
 
-    const pendingUnlinkedInvites = db
-      .prepare(
-        `SELECT id, preferred_seat_no
-         FROM email_invitations
-         WHERE session_id = ?
-           AND status = 'SENT'
-           AND registration_id IS NULL
-           AND id != ?`
+    const pendingUnlinkedInvites = await db
+      .collection('email_invitations')
+      .find(
+        {
+          session_id: Number(sessionId),
+          status: 'SENT',
+          registration_id: null,
+          id: { $ne: existingEmailInvite?.id || 0 },
+        },
+        { projection: { id: 1, preferred_seat_no: 1 }, ...txOpts(txSession) }
       )
-      .all(sessionId, existingEmailInvite?.id || 0);
+      .toArray();
     const reservedPreferredSeats = new Set(
       pendingUnlinkedInvites.map((r) => r.preferred_seat_no).filter(Boolean)
     );
@@ -3138,14 +3321,14 @@ export async function inviteByEmail(
     let assignedSeatNo = pickFreeSeat();
 
     if (targetUser) {
-      const existingReg = db
-        .prepare(
-          `SELECT * FROM registrations
-           WHERE user_id = ?
-             AND session_id = ?
-             AND status IN ('WAITLISTED', 'INVITED', 'CONFIRMED', 'ATTENDED', 'NO_SHOW')`
-        )
-        .get(targetUser.id, sessionId);
+      const existingReg = await db.collection('registrations').findOne(
+        {
+          user_id: targetUser.id,
+          session_id: Number(sessionId),
+          status: { $in: ACTIVE_REG_STATUSES },
+        },
+        txOpts(txSession)
+      );
 
       if (existingReg && existingReg.status !== 'WAITLISTED') {
         throw new AppError(
@@ -3155,121 +3338,132 @@ export async function inviteByEmail(
         );
       }
 
-      checkScheduleConflictInTx(db, { userId: targetUser.id, session });
+      await checkScheduleConflictInTx(db, { userId: targetUser.id, session, txSession });
 
       if (!assignedSeatNo) {
-        assignedSeatNo = getNextAvailableSeatNoInTx(
+        assignedSeatNo = await getNextAvailableSeatNoInTx(
           db,
           sessionId,
           session.capacity,
           requestedSeatNo,
-          guestSet
+          guestSet,
+          txSession
         );
       }
 
       if (existingReg && existingReg.status === 'WAITLISTED') {
         registrationId = existingReg.id;
-        db.prepare(
-          `UPDATE registrations
-           SET status = 'INVITED',
-               waitlist_no = NULL,
-               seat_no = ?,
-               invited_at = ?,
-               invite_expires_at = ?,
-               updated_at = ?
-           WHERE id = ?`
-        ).run(assignedSeatNo, nowIso, deadlineIso, nowIso, registrationId);
-
-        db.prepare(
-          `INSERT INTO registration_history (
-            registration_id, session_id, user_id, old_status, new_status, actor_id, actor_type, reason, created_at
-          )
-          VALUES (?, ?, ?, 'WAITLISTED', 'INVITED', ?, 'BTC', 'Ban tổ chức gửi lời mời qua email', ?)`
-        ).run(registrationId, sessionId, targetUser.id, actorId, nowIso);
-
-        resequenceWaitlistInTx(db, sessionId, nowIso);
+        await db.collection('registrations').updateOne(
+          { id: registrationId },
+          {
+            $set: {
+              status: 'INVITED',
+              waitlist_no: null,
+              seat_no: assignedSeatNo,
+              invited_at: nowIso,
+              invite_expires_at: deadlineIso,
+              updated_at: nowIso,
+            },
+          },
+          txOpts(txSession)
+        );
+        await insertHistoryInTx(db, txSession, {
+          registration_id: registrationId,
+          session_id: Number(sessionId),
+          user_id: targetUser.id,
+          old_status: 'WAITLISTED',
+          new_status: 'INVITED',
+          actor_id: actorId,
+          actor_type: 'BTC',
+          reason: 'Ban tổ chức gửi lời mời qua email',
+          created_at: nowIso,
+        });
+        await resequenceWaitlistInTx(db, sessionId, nowIso, txSession);
       } else {
-        const regRes = db
-          .prepare(
-            `INSERT INTO registrations (
-              user_id, session_id, status, waitlist_no, seat_no, invite_expires_at,
-              invited_at, confirmed_at, attended_at, cancelled_at, created_at, updated_at
-            )
-            VALUES (?, ?, 'INVITED', NULL, ?, ?, ?, NULL, NULL, NULL, ?, ?)`
-          )
-          .run(targetUser.id, sessionId, assignedSeatNo, deadlineIso, nowIso, nowIso, nowIso);
-        registrationId = Number(regRes.lastInsertRowid);
-
-        db.prepare(
-          `INSERT INTO registration_history (
-            registration_id, session_id, user_id, old_status, new_status, actor_id, actor_type, reason, created_at
-          )
-          VALUES (?, ?, ?, NULL, 'INVITED', ?, 'BTC', 'Ban tổ chức gửi lời mời qua email', ?)`
-        ).run(registrationId, sessionId, targetUser.id, actorId, nowIso);
+        const regDoc = await insertDoc(
+          db,
+          'registrations',
+          {
+            user_id: targetUser.id,
+            session_id: Number(sessionId),
+            status: 'INVITED',
+            waitlist_no: null,
+            seat_no: assignedSeatNo,
+            invite_expires_at: deadlineIso,
+            invited_at: nowIso,
+            confirmed_at: null,
+            attended_at: null,
+            cancelled_at: null,
+            created_at: nowIso,
+            updated_at: nowIso,
+          },
+          txSession
+        );
+        registrationId = regDoc.id;
+        await insertHistoryInTx(db, txSession, {
+          registration_id: registrationId,
+          session_id: Number(sessionId),
+          user_id: targetUser.id,
+          old_status: null,
+          new_status: 'INVITED',
+          actor_id: actorId,
+          actor_type: 'BTC',
+          reason: 'Ban tổ chức gửi lời mời qua email',
+          created_at: nowIso,
+        });
       }
 
       const cols = session.seat_cols || getDefaultGridCols(session.capacity);
       const seatLabel = assignedSeatNo ? formatSeatCode(assignedSeatNo, cols) : null;
-      db.prepare(
-        `INSERT INTO notifications (
-          user_id, session_id, registration_id, type, title, message, is_read, created_at
-        )
-        VALUES (?, ?, ?, 'WAITLIST_INVITED', ?, ?, 0, ?)`
-      ).run(
-        targetUser.id,
-        sessionId,
-        registrationId,
-        'Lời mời tham dự workshop qua email',
-        `Ban tổ chức mời bạn tham dự "${session.label}" (${session.workshop_title})${seatLabel ? ` tại ghế ${seatLabel}` : ''}. Vui lòng xác nhận trước ${formatViDateTime(deadlineIso)}.`,
-        nowIso
-      );
+      await insertNotificationInTx(db, txSession, {
+        user_id: targetUser.id,
+        session_id: Number(sessionId),
+        registration_id: registrationId,
+        type: 'WAITLIST_INVITED',
+        title: 'Lời mời tham dự workshop qua email',
+        message: `Ban tổ chức mời bạn tham dự "${session.label}" (${session.workshop_title})${seatLabel ? ` tại ghế ${seatLabel}` : ''}. Vui lòng xác nhận trước ${formatViDateTime(deadlineIso)}.`,
+        created_at: nowIso,
+      });
     }
 
     let invitationId;
     if (existingEmailInvite) {
-      db.prepare(
-        `UPDATE email_invitations
-         SET user_id = ?, registration_id = ?, preferred_seat_no = ?, status = 'SENT', invited_by = ?, created_at = ?
-         WHERE id = ?`
-      ).run(
-        targetUser?.id || null,
-        registrationId,
-        assignedSeatNo,
-        actorId,
-        nowIso,
-        existingEmailInvite.id
+      await db.collection('email_invitations').updateOne(
+        { id: existingEmailInvite.id },
+        {
+          $set: {
+            user_id: targetUser?.id || null,
+            registration_id: registrationId,
+            preferred_seat_no: assignedSeatNo,
+            status: 'SENT',
+            invited_by: actorId,
+            created_at: nowIso,
+          },
+        },
+        txOpts(txSession)
       );
       invitationId = existingEmailInvite.id;
     } else {
-      const invRes = db
-        .prepare(
-          `INSERT INTO email_invitations (
-            session_id, email, user_id, registration_id, preferred_seat_no, status, invited_by, created_at
-          )
-          VALUES (?, ?, ?, ?, ?, 'SENT', ?, ?)`
-        )
-        .run(
-          sessionId,
-          cleanEmail,
-          targetUser?.id || null,
-          registrationId,
-          assignedSeatNo,
-          actorId,
-          nowIso
-        );
-      invitationId = Number(invRes.lastInsertRowid);
+      const invDoc = await insertDoc(
+        db,
+        'email_invitations',
+        {
+          session_id: Number(sessionId),
+          email: cleanEmail,
+          email_lower: cleanEmail,
+          user_id: targetUser?.id || null,
+          registration_id: registrationId,
+          preferred_seat_no: assignedSeatNo,
+          status: 'SENT',
+          invited_by: actorId,
+          created_at: nowIso,
+        },
+        txSession
+      );
+      invitationId = invDoc.id;
     }
 
-    const invitation = db
-      .prepare(
-        `SELECT ei.*, u.full_name, u.student_code, r.status as registration_status, r.seat_no as registration_seat_no
-         FROM email_invitations ei
-         LEFT JOIN users u ON u.id = ei.user_id
-         LEFT JOIN registrations r ON r.id = ei.registration_id
-         WHERE ei.id = ?`
-      )
-      .get(invitationId);
-
+    const invitation = await getHydratedInvitation(db, invitationId, txSession);
     return {
       invitation,
       account_found: Boolean(targetUser),
@@ -3282,20 +3476,20 @@ export async function revokeEmailInvitation(
   db,
   { sessionId, inviteId, actorId, now = new Date() }
 ) {
-  return withSessionTransaction(db, sessionId, () => {
+  return withSessionTransaction(db, sessionId, async (txSession) => {
     const nowIso = now.toISOString();
-    const inv = db
-      .prepare('SELECT * FROM email_invitations WHERE id = ? AND session_id = ?')
-      .get(inviteId, sessionId);
+    const inv = await db
+      .collection('email_invitations')
+      .findOne({ id: Number(inviteId), session_id: Number(sessionId) }, txOpts(txSession));
 
     if (!inv) {
       throw new AppError(404, 'INVITE_NOT_FOUND', 'Không tìm thấy lời mời cần thu hồi.');
     }
 
     if (inv.registration_id) {
-      const reg = db
-        .prepare('SELECT * FROM registrations WHERE id = ?')
-        .get(inv.registration_id);
+      const reg = await db
+        .collection('registrations')
+        .findOne({ id: inv.registration_id }, txOpts(txSession));
       if (reg) {
         if (['CONFIRMED', 'ATTENDED', 'NO_SHOW'].includes(reg.status)) {
           throw new AppError(
@@ -3305,44 +3499,44 @@ export async function revokeEmailInvitation(
           );
         }
         if (reg.status === 'INVITED') {
-          db.prepare(
-            `UPDATE registrations
-             SET status = 'CANCELLED',
-                 seat_no = NULL,
-                 invite_expires_at = NULL,
-                 cancelled_at = ?,
-                 updated_at = ?
-             WHERE id = ?`
-          ).run(nowIso, nowIso, reg.id);
-
-          db.prepare(
-            `INSERT INTO registration_history (
-              registration_id, session_id, user_id, old_status, new_status, actor_id, actor_type, reason, created_at
-            )
-            VALUES (?, ?, ?, 'INVITED', 'CANCELLED', ?, 'BTC', 'Ban tổ chức thu hồi lời mời qua email', ?)`
-          ).run(reg.id, sessionId, reg.user_id, actorId, nowIso);
-
-          promoteWaitlistInTx(db, sessionId, now);
+          await db.collection('registrations').updateOne(
+            { id: reg.id },
+            {
+              $set: {
+                status: 'CANCELLED',
+                seat_no: null,
+                invite_expires_at: null,
+                cancelled_at: nowIso,
+                updated_at: nowIso,
+              },
+            },
+            txOpts(txSession)
+          );
+          await insertHistoryInTx(db, txSession, {
+            registration_id: reg.id,
+            session_id: Number(sessionId),
+            user_id: reg.user_id,
+            old_status: 'INVITED',
+            new_status: 'CANCELLED',
+            actor_id: actorId,
+            actor_type: 'BTC',
+            reason: 'Ban tổ chức thu hồi lời mời qua email',
+            created_at: nowIso,
+          });
+          await promoteWaitlistInTx(db, sessionId, now, txSession);
         }
       }
     }
 
-    db.prepare(
-      `UPDATE email_invitations
-       SET status = 'CANCELLED'
-       WHERE id = ?`
-    ).run(inviteId);
+    await db
+      .collection('email_invitations')
+      .updateOne(
+        { id: Number(inviteId) },
+        { $set: { status: 'CANCELLED' } },
+        txOpts(txSession)
+      );
 
-    const updated = db
-      .prepare(
-        `SELECT ei.*, u.full_name, u.student_code, r.status as registration_status, r.seat_no as registration_seat_no
-         FROM email_invitations ei
-         LEFT JOIN users u ON u.id = ei.user_id
-         LEFT JOIN registrations r ON r.id = ei.registration_id
-         WHERE ei.id = ?`
-      )
-      .get(inviteId);
-
+    const updated = await getHydratedInvitation(db, inviteId, txSession);
     return { invitation: updated };
   });
 }
@@ -3354,79 +3548,83 @@ export async function linkPendingEmailInvitationsForUser(
   const cleanEmail = String(email || '').trim().toLowerCase();
   if (!cleanEmail) return 0;
 
-  const pending = db
-    .prepare(
-      `SELECT ei.*, s.start_at, s.end_at, s.capacity, s.invite_window_minutes, s.label, w.title as workshop_title, w.status as workshop_status
-       FROM email_invitations ei
-       JOIN sessions s ON s.id = ei.session_id
-       JOIN workshops w ON w.id = s.workshop_id
-       WHERE LOWER(ei.email) = ?
-         AND ei.user_id IS NULL
-         AND ei.status = 'SENT'`
-    )
-    .all(cleanEmail);
+  const pending = await db
+    .collection('email_invitations')
+    .find({ email_lower: cleanEmail, user_id: null, status: 'SENT' })
+    .toArray();
 
   let linked = 0;
   const nowIso = now.toISOString();
   const nowMs = now.getTime();
 
   for (const item of pending) {
-    if (item.workshop_status !== 'PUBLISHED' || nowMs >= new Date(item.end_at).getTime()) {
+    const sess = await getSessionWithWorkshopInTx(db, item.session_id);
+    if (!sess || sess.workshop_status !== 'PUBLISHED' || nowMs >= new Date(sess.end_at).getTime()) {
       continue;
     }
-    await withSessionTransaction(db, item.session_id, () => {
-      const guestSet = getGuestSeatSetInTx(db, item.session_id);
-      const occupiedCount = db
-        .prepare(
-          `SELECT COUNT(*) as cnt FROM registrations
-           WHERE session_id = ? AND status IN ('CONFIRMED', 'INVITED', 'ATTENDED', 'NO_SHOW')`
-        )
-        .get(item.session_id).cnt;
-      if (item.capacity - guestSet.size - occupiedCount <= 0) return;
 
-      const seatNo = getNextAvailableSeatNoInTx(
+    await withSessionTransaction(db, item.session_id, async (txSession) => {
+      const guestSet = await getGuestSeatSetInTx(db, item.session_id, txSession);
+      const occupiedCount = await db
+        .collection('registrations')
+        .countDocuments(
+          { session_id: item.session_id, status: { $in: ACTIVE_OCCUPIED_STATUSES } },
+          txOpts(txSession)
+        );
+      if (sess.capacity - guestSet.size - occupiedCount <= 0) return;
+
+      const seatNo = await getNextAvailableSeatNoInTx(
         db,
         item.session_id,
-        item.capacity,
+        sess.capacity,
         item.preferred_seat_no || null,
-        guestSet
+        guestSet,
+        txSession
       );
       if (!seatNo) return;
 
-      const windowMs = (item.invite_window_minutes || 1440) * 60 * 1000;
-      const startMs = new Date(item.start_at).getTime();
-      const endMs = new Date(item.end_at).getTime();
+      const windowMs = (sess.invite_window_minutes || 1440) * 60 * 1000;
+      const startMs = new Date(sess.start_at).getTime();
+      const endMs = new Date(sess.end_at).getTime();
       const cutoffMs = startMs > nowMs ? startMs : endMs;
       const deadlineIso = new Date(Math.min(nowMs + windowMs, cutoffMs)).toISOString();
 
-      const regRes = db
-        .prepare(
-          `INSERT INTO registrations (
-            user_id, session_id, status, waitlist_no, seat_no, invite_expires_at,
-            invited_at, confirmed_at, attended_at, cancelled_at, created_at, updated_at
-          )
-          VALUES (?, ?, 'INVITED', NULL, ?, ?, ?, NULL, NULL, NULL, ?, ?)`
-        )
-        .run(userId, item.session_id, seatNo, deadlineIso, nowIso, nowIso, nowIso);
-      const regId = Number(regRes.lastInsertRowid);
-
-      db.prepare(
-        `UPDATE email_invitations SET user_id = ?, registration_id = ? WHERE id = ?`
-      ).run(userId, regId, item.id);
-
-      db.prepare(
-        `INSERT INTO notifications (
-          user_id, session_id, registration_id, type, title, message, is_read, created_at
-        )
-        VALUES (?, ?, ?, 'WAITLIST_INVITED', ?, ?, 0, ?)`
-      ).run(
-        userId,
-        item.session_id,
-        regId,
-        'Lời mời tham dự workshop qua email',
-        `Ban tổ chức mời bạn tham dự "${item.label}" (${item.workshop_title}). Vui lòng xác nhận trước ${formatViDateTime(deadlineIso)}.`,
-        nowIso
+      const regDoc = await insertDoc(
+        db,
+        'registrations',
+        {
+          user_id: Number(userId),
+          session_id: item.session_id,
+          status: 'INVITED',
+          waitlist_no: null,
+          seat_no: seatNo,
+          invite_expires_at: deadlineIso,
+          invited_at: nowIso,
+          confirmed_at: null,
+          attended_at: null,
+          cancelled_at: null,
+          created_at: nowIso,
+          updated_at: nowIso,
+        },
+        txSession
       );
+
+      await db.collection('email_invitations').updateOne(
+        { id: item.id },
+        { $set: { user_id: Number(userId), registration_id: regDoc.id } },
+        txOpts(txSession)
+      );
+
+      await insertNotificationInTx(db, txSession, {
+        user_id: Number(userId),
+        session_id: item.session_id,
+        registration_id: regDoc.id,
+        type: 'WAITLIST_INVITED',
+        title: 'Lời mời tham dự workshop qua email',
+        message: `Ban tổ chức mời bạn tham dự "${sess.label}" (${sess.workshop_title}). Vui lòng xác nhận trước ${formatViDateTime(deadlineIso)}.`,
+        created_at: nowIso,
+      });
+
       linked += 1;
     });
   }

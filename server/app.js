@@ -1,6 +1,7 @@
 import path from 'node:path';
 import fs from 'node:fs';
 import express from 'express';
+import { getNextSeq, stripMongoId, stripMongoIds } from './db.js';
 import {
   createAuthMiddleware,
   hashPassword,
@@ -80,9 +81,9 @@ export function createApp({ db, getNow = () => new Date() }) {
         throw new AppError(400, 'INVALID_EMAIL', 'Địa chỉ email không đúng định dạng.');
       }
 
-      const user = db
-        .prepare('SELECT * FROM users WHERE email = ?')
-        .get(cleanEmail);
+      const user = await db
+        .collection('users')
+        .findOne({ email_lower: cleanEmail.toLowerCase() });
 
       if (!user || !verifyPassword(rawPassword, user.password_hash)) {
         throw new AppError(401, 'INVALID_CREDENTIALS', 'Email hoặc mật khẩu không chính xác.');
@@ -171,9 +172,9 @@ export function createApp({ db, getNow = () => new Date() }) {
         );
       }
 
-      const existing = db
-        .prepare('SELECT id FROM users WHERE email = ?')
-        .get(normalizedEmail);
+      const existing = await db
+        .collection('users')
+        .findOne({ email_lower: normalizedEmail }, { projection: { id: 1 } });
       if (existing) {
         throw new AppError(409, 'EMAIL_EXISTS', 'Email này đã được đăng ký.');
       }
@@ -181,14 +182,17 @@ export function createApp({ db, getNow = () => new Date() }) {
       const nowIso = getNow().toISOString();
       const hash = hashPassword(rawPassword);
 
-      const result = db
-        .prepare(
-          `INSERT INTO users (full_name, email, password_hash, role, student_code, created_at)
-           VALUES (?, ?, ?, 'SV', ?, ?)`
-        )
-        .run(cleanName, normalizedEmail, hash, cleanCode, nowIso);
-
-      const userId = Number(result.lastInsertRowid);
+      const userId = await getNextSeq(db, 'users');
+      await db.collection('users').insertOne({
+        id: userId,
+        full_name: cleanName,
+        email: normalizedEmail,
+        email_lower: normalizedEmail,
+        password_hash: hash,
+        role: 'SV',
+        student_code: cleanCode,
+        created_at: nowIso,
+      });
       await linkPendingEmailInvitationsForUser(db, {
         userId,
         email: normalizedEmail,
@@ -219,11 +223,9 @@ export function createApp({ db, getNow = () => new Date() }) {
     requireAuth,
     asyncHandler(async (req, res) => {
       await sweepAllAutomations(db, getNow());
-      const unreadCount = db
-        .prepare(
-          'SELECT COUNT(*) as cnt FROM notifications WHERE user_id = ? AND is_read = 0'
-        )
-        .get(req.user.id).cnt;
+      const unreadCount = await db
+        .collection('notifications')
+        .countDocuments({ user_id: req.user.id, is_read: 0 });
 
       res.json({
         user: req.user,
@@ -238,7 +240,7 @@ export function createApp({ db, getNow = () => new Date() }) {
     requireAuth,
     asyncHandler(async (req, res) => {
       const includeInactive = req.user.role === 'BTC' && req.query.all === '1';
-      res.json({ session_types: listSessionTypes(db, { includeInactive }) });
+      res.json({ session_types: await listSessionTypes(db, { includeInactive }) });
     })
   );
 
@@ -247,7 +249,7 @@ export function createApp({ db, getNow = () => new Date() }) {
     requireAuth,
     requireRole('BTC'),
     asyncHandler(async (req, res) => {
-      const created = createSessionType(db, { name: req.body?.name });
+      const created = await createSessionType(db, { name: req.body?.name });
       res.status(201).json({ session_type: created });
     })
   );
@@ -261,7 +263,7 @@ export function createApp({ db, getNow = () => new Date() }) {
       if (!Number.isInteger(id) || id <= 0) {
         throw new AppError(400, 'INVALID_ID', 'Mã loại ca không hợp lệ.');
       }
-      const updated = updateSessionType(db, {
+      const updated = await updateSessionType(db, {
         id,
         name: req.body?.name,
         active: req.body?.active,
@@ -275,7 +277,7 @@ export function createApp({ db, getNow = () => new Date() }) {
     requireAuth,
     asyncHandler(async (req, res) => {
       const includeInactive = req.user.role === 'BTC' && req.query.all === '1';
-      res.json({ locations: listLocations(db, { includeInactive }) });
+      res.json({ locations: await listLocations(db, { includeInactive }) });
     })
   );
 
@@ -284,7 +286,7 @@ export function createApp({ db, getNow = () => new Date() }) {
     requireAuth,
     requireRole('BTC'),
     asyncHandler(async (req, res) => {
-      const created = createLocation(db, {
+      const created = await createLocation(db, {
         name: req.body?.name,
         capacity_hint: req.body?.capacity_hint,
       });
@@ -301,7 +303,7 @@ export function createApp({ db, getNow = () => new Date() }) {
       if (!Number.isInteger(id) || id <= 0) {
         throw new AppError(400, 'INVALID_ID', 'Mã địa điểm không hợp lệ.');
       }
-      const updated = updateLocation(db, {
+      const updated = await updateLocation(db, {
         id,
         name: req.body?.name,
         capacity_hint: req.body?.capacity_hint,
@@ -450,7 +452,7 @@ export function createApp({ db, getNow = () => new Date() }) {
     requireRole('BTC'),
     asyncHandler(async (req, res) => {
       const { title, description, speaker, status, sessions } = req.body || {};
-      const created = createWorkshop(db, {
+      const created = await createWorkshop(db, {
         actorId: req.user.id,
         title,
         description,
@@ -473,7 +475,7 @@ export function createApp({ db, getNow = () => new Date() }) {
         throw new AppError(400, 'INVALID_WORKSHOP_ID', 'Mã workshop không hợp lệ.');
       }
       const { title, description, speaker, status } = req.body || {};
-      const updated = updateWorkshop(db, {
+      const updated = await updateWorkshop(db, {
         workshopId,
         title,
         description,
@@ -494,7 +496,7 @@ export function createApp({ db, getNow = () => new Date() }) {
       if (!Number.isInteger(workshopId) || workshopId <= 0) {
         throw new AppError(400, 'INVALID_WORKSHOP_ID', 'Mã workshop không hợp lệ.');
       }
-      const result = deleteWorkshop(db, { workshopId, now: getNow() });
+      const result = await deleteWorkshop(db, { workshopId, now: getNow() });
       res.json(result);
     })
   );
@@ -522,7 +524,7 @@ export function createApp({ db, getNow = () => new Date() }) {
       if (!Number.isInteger(workshopId) || workshopId <= 0) {
         throw new AppError(400, 'INVALID_WORKSHOP_ID', 'Mã workshop không hợp lệ.');
       }
-      const session = createSession(db, {
+      const session = await createSession(db, {
         workshopId,
         payload: req.body || {},
         now: getNow(),
@@ -574,7 +576,7 @@ export function createApp({ db, getNow = () => new Date() }) {
     asyncHandler(async (req, res) => {
       const q = req.query.q || '';
       const sessionId = req.query.sessionId ? Number(req.query.sessionId) : null;
-      const students = suggestStudentsForInvite(db, {
+      const students = await suggestStudentsForInvite(db, {
         query: q,
         sessionId: Number.isInteger(sessionId) && sessionId > 0 ? sessionId : null,
       });
@@ -729,15 +731,13 @@ export function createApp({ db, getNow = () => new Date() }) {
     requireAuth,
     asyncHandler(async (req, res) => {
       await sweepAllAutomations(db, getNow());
-      const items = db
-        .prepare(
-          `SELECT *
-           FROM notifications
-           WHERE user_id = ?
-           ORDER BY created_at DESC, id DESC
-           LIMIT 100`
-        )
-        .all(req.user.id);
+      const itemsRaw = await db
+        .collection('notifications')
+        .find({ user_id: req.user.id })
+        .sort({ created_at: -1, id: -1 })
+        .limit(100)
+        .toArray();
+      const items = stripMongoIds(itemsRaw);
 
       const unreadCount = items.reduce((acc, item) => acc + (item.is_read === 0 ? 1 : 0), 0);
       res.json({ unread_count: unreadCount, notifications: items });
@@ -749,10 +749,9 @@ export function createApp({ db, getNow = () => new Date() }) {
     requireAuth,
     asyncHandler(async (req, res) => {
       const notifId = Number(req.params.id);
-      db.prepare('UPDATE notifications SET is_read = 1 WHERE id = ? AND user_id = ?').run(
-        notifId,
-        req.user.id
-      );
+      await db
+        .collection('notifications')
+        .updateOne({ id: notifId, user_id: req.user.id }, { $set: { is_read: 1 } });
       res.json({ ok: true });
     })
   );
@@ -761,9 +760,9 @@ export function createApp({ db, getNow = () => new Date() }) {
     '/api/notifications/read-all',
     requireAuth,
     asyncHandler(async (req, res) => {
-      db.prepare('UPDATE notifications SET is_read = 1 WHERE user_id = ?').run(
-        req.user.id
-      );
+      await db
+        .collection('notifications')
+        .updateMany({ user_id: req.user.id }, { $set: { is_read: 1 } });
       res.json({ ok: true });
     })
   );
@@ -788,17 +787,19 @@ export function createApp({ db, getNow = () => new Date() }) {
     }
 
     const msg = String(err?.message || '');
-    if (msg.includes('uq_session_seat_active')) {
-      return res.status(409).json({
-        error: 'SEAT_TAKEN',
-        message: 'Ghế đã có người chọn.',
-      });
-    }
-    if (msg.includes('idx_reg_active_user_session') || msg.includes('UNIQUE constraint failed')) {
-      return res.status(409).json({
-        error: 'ALREADY_REGISTERED',
-        message: 'Bạn đã đăng ký ca này rồi.',
-      });
+    if (err?.code === 11000 || msg.includes('uq_session_seat_active')) {
+      if (msg.includes('uq_session_seat_active')) {
+        return res.status(409).json({
+          error: 'SEAT_TAKEN',
+          message: 'Ghế đã có người chọn.',
+        });
+      }
+      if (msg.includes('idx_reg_active_user_session')) {
+        return res.status(409).json({
+          error: 'ALREADY_REGISTERED',
+          message: 'Bạn đã đăng ký ca này rồi.',
+        });
+      }
     }
     if (msg.includes('OVER_CAPACITY')) {
       return res.status(409).json({

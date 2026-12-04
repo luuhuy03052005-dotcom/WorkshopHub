@@ -8,16 +8,17 @@
     "node": "24.x"
   },
   "scripts": {
-    "dev": "concurrently -k -n SERVER,CLIENT -c cyan,green \"node --no-warnings=ExperimentalWarning --watch server/index.js\" \"vite\"",
-    "server": "node --no-warnings=ExperimentalWarning server/index.js",
+    "dev": "concurrently -k -n SERVER,CLIENT -c cyan,green \"node --env-file-if-exists=.env --watch server/index.js\" \"vite\"",
+    "server": "node --env-file-if-exists=.env server/index.js",
     "build": "vite build",
-    "start": "cross-env NODE_ENV=production node --no-warnings=ExperimentalWarning server/index.js",
-    "seed": "node --no-warnings=ExperimentalWarning server/seed-cli.js",
-    "test": "node --no-warnings=ExperimentalWarning --test tests/*.test.js"
+    "start": "cross-env NODE_ENV=production node --env-file-if-exists=.env server/index.js",
+    "seed": "node --env-file-if-exists=.env server/seed-cli.js",
+    "test": "node --env-file-if-exists=.env --test tests/*.test.js"
   },
   "dependencies": {
     "express": "^4.21.2",
     "lucide-react": "^0.468.0",
+    "mongodb": "^7.10.0",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
     "react-router-dom": "^6.28.0"

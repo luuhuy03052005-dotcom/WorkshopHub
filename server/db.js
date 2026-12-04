@@ -1,6 +1,4 @@
-import fs from 'node:fs';
-import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { MongoClient } from 'mongodb';
 import { hashPassword } from './auth.js';
 
 export const DEFAULT_SESSION_TYPES = [
@@ -31,406 +29,192 @@ export function getDefaultGridCols(capacity) {
   return 8;
 }
 
-export function createDatabase(dbPath) {
-  const defaultPath = process.env.DB_PATH
-    ? path.resolve(process.env.DB_PATH)
-    : process.env.VERCEL
-    ? '/tmp/workshop.db'
-    : path.resolve(process.cwd(), 'data', 'workshop.db');
-  const resolvedPath = dbPath || defaultPath;
+export function stripMongoId(doc) {
+  if (!doc) return null;
+  const { _id, _tx_seq, email_lower, ...rest } = doc;
+  return rest;
+}
 
-  if (resolvedPath !== ':memory:') {
-    fs.mkdirSync(path.dirname(resolvedPath), { recursive: true });
+export function stripMongoIds(docs) {
+  return Array.isArray(docs) ? docs.map(stripMongoId) : [];
+}
+
+function parseDbNameFromUri(uri) {
+  try {
+    const clean = String(uri).replace(/^mongodb(\+srv)?:\/\/[^/]+/, '');
+    const pathPart = clean.split('?')[0].replace(/^\/+/, '').trim();
+    return pathPart || null;
+  } catch {
+    return null;
+  }
+}
+
+export async function getNextSeq(db, name, txSession = null) {
+  const opts = { upsert: true, returnDocument: 'after' };
+  if (txSession) opts.session = txSession;
+  const res = await db
+    .collection('counters')
+    .findOneAndUpdate({ _id: name }, { $inc: { seq: 1 } }, opts);
+  return res.seq;
+}
+
+async function setSeqMin(db, name, minVal) {
+  await db
+    .collection('counters')
+    .updateOne({ _id: name }, { $max: { seq: minVal } }, { upsert: true });
+}
+
+export async function connectDatabase({ uri = null, dbName = null } = {}) {
+  const resolvedUri = uri || process.env.MONGODB_URI;
+  if (!resolvedUri) {
+    throw new Error(
+      'Thiếu biến môi trường MONGODB_URI để kết nối MongoDB. Vui lòng thiết lập MONGODB_URI trong .env hoặc Vercel Environment Variables.'
+    );
   }
 
-  const db = new DatabaseSync(resolvedPath);
-  db._inTxDepth = 0;
+  const resolvedDbName =
+    dbName ||
+    process.env.MONGODB_DB_NAME ||
+    parseDbNameFromUri(resolvedUri) ||
+    'workshophub';
 
-  if (resolvedPath !== ':memory:') {
-    db.exec('PRAGMA journal_mode = WAL;');
-  }
-  db.exec('PRAGMA foreign_keys = ON;');
-  db.exec('PRAGMA busy_timeout = 5000;');
+  const client = new MongoClient(resolvedUri, {
+    serverSelectionTimeoutMS: 10_000,
+  });
+  await client.connect();
 
-  initSchema(db);
+  const db = client.db(resolvedDbName);
+  db._mongoClient = client;
+  db._dbName = resolvedDbName;
+  db._supportsTransactions = true;
+  db.close = async () => client.close();
+
+  await initSchema(db);
   return db;
 }
 
-export function initSchema(db) {
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS users (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      full_name TEXT NOT NULL,
-      email TEXT NOT NULL UNIQUE COLLATE NOCASE,
-      password_hash TEXT NOT NULL,
-      role TEXT NOT NULL CHECK (role IN ('SV', 'BTC')),
-      student_code TEXT,
-      created_at TEXT NOT NULL
-    );
+export async function initSchema(db) {
+  await Promise.all([
+    db.collection('users').createIndexes([
+      { key: { id: 1 }, unique: true, name: 'uq_users_id' },
+      { key: { email_lower: 1 }, unique: true, name: 'uq_users_email_lower' },
+      { key: { role: 1 }, name: 'idx_users_role' },
+    ]),
+    db.collection('session_types').createIndexes([
+      { key: { id: 1 }, unique: true, name: 'uq_session_types_id' },
+      { key: { name: 1 }, unique: true, name: 'uq_session_types_name' },
+    ]),
+    db.collection('locations').createIndexes([
+      { key: { id: 1 }, unique: true, name: 'uq_locations_id' },
+      { key: { name: 1 }, unique: true, name: 'uq_locations_name' },
+    ]),
+    db.collection('workshops').createIndexes([
+      { key: { id: 1 }, unique: true, name: 'uq_workshops_id' },
+      { key: { status: 1, created_at: -1 }, name: 'idx_workshops_status_created' },
+    ]),
+    db.collection('sessions').createIndexes([
+      { key: { id: 1 }, unique: true, name: 'uq_sessions_id' },
+      { key: { workshop_id: 1 }, name: 'idx_sessions_workshop' },
+      { key: { end_at: 1, attendance_finalized: 1 }, name: 'idx_sessions_end_finalized' },
+    ]),
+    db.collection('guest_seats').createIndexes([
+      { key: { id: 1 }, unique: true, name: 'uq_guest_seats_id' },
+      { key: { session_id: 1, seat_no: 1 }, unique: true, name: 'uq_guest_session_seat' },
+    ]),
+    db.collection('email_invitations').createIndexes([
+      { key: { id: 1 }, unique: true, name: 'uq_email_inv_id' },
+      { key: { session_id: 1, email_lower: 1 }, unique: true, name: 'uq_email_inv_session_email' },
+      { key: { email_lower: 1, status: 1 }, name: 'idx_email_inv_email_status' },
+      { key: { registration_id: 1 }, name: 'idx_email_inv_reg' },
+    ]),
+    db.collection('registrations').createIndexes([
+      { key: { id: 1 }, unique: true, name: 'uq_registrations_id' },
+      {
+        key: { user_id: 1, session_id: 1 },
+        unique: true,
+        name: 'idx_reg_active_user_session',
+        partialFilterExpression: {
+          status: { $in: ['CONFIRMED', 'INVITED', 'WAITLISTED', 'ATTENDED', 'NO_SHOW'] },
+        },
+      },
+      {
+        key: { session_id: 1, seat_no: 1 },
+        unique: true,
+        name: 'uq_session_seat_active',
+        partialFilterExpression: {
+          seat_no: { $type: 'number' },
+          status: { $in: ['CONFIRMED', 'INVITED', 'ATTENDED', 'NO_SHOW'] },
+        },
+      },
+      { key: { session_id: 1, status: 1, waitlist_no: 1 }, name: 'idx_reg_session_status_waitlist' },
+      { key: { status: 1, invite_expires_at: 1 }, name: 'idx_reg_invited_expires' },
+      { key: { user_id: 1 }, name: 'idx_reg_user' },
+    ]),
+    db.collection('registration_history').createIndexes([
+      { key: { id: 1 }, unique: true, name: 'uq_reg_history_id' },
+      { key: { session_id: 1, created_at: -1, id: -1 }, name: 'idx_reg_history_session' },
+    ]),
+    db.collection('session_changes').createIndexes([
+      { key: { id: 1 }, unique: true, name: 'uq_session_changes_id' },
+      { key: { session_id: 1, created_at: -1, id: -1 }, name: 'idx_session_changes_session' },
+    ]),
+    db.collection('notifications').createIndexes([
+      { key: { id: 1 }, unique: true, name: 'uq_notifications_id' },
+      { key: { user_id: 1, created_at: -1, id: -1 }, name: 'idx_notifications_user' },
+    ]),
+  ]);
 
-    CREATE TABLE IF NOT EXISTS session_types (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      name TEXT NOT NULL UNIQUE,
-      active INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1))
-    );
-
-    CREATE TABLE IF NOT EXISTS locations (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      name TEXT NOT NULL UNIQUE,
-      capacity_hint INTEGER,
-      active INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1))
-    );
-
-    CREATE TABLE IF NOT EXISTS workshops (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      title TEXT NOT NULL,
-      description TEXT NOT NULL,
-      speaker TEXT NOT NULL,
-      status TEXT NOT NULL DEFAULT 'PUBLISHED' CHECK (status IN ('DRAFT', 'PUBLISHED', 'CANCELLED')),
-      created_by INTEGER NOT NULL REFERENCES users(id),
-      created_at TEXT NOT NULL,
-      updated_at TEXT NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS sessions (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      workshop_id INTEGER NOT NULL REFERENCES workshops(id) ON DELETE CASCADE,
-      label TEXT NOT NULL,
-      start_at TEXT NOT NULL,
-      end_at TEXT NOT NULL,
-      reg_open_at TEXT NOT NULL,
-      reg_close_at TEXT NOT NULL,
-      location TEXT NOT NULL,
-      capacity INTEGER NOT NULL CHECK (capacity > 0),
-      seat_rows INTEGER NOT NULL DEFAULT 4,
-      seat_cols INTEGER NOT NULL DEFAULT 6,
-      invite_window_minutes INTEGER NOT NULL DEFAULT 1440 CHECK (invite_window_minutes > 0),
-      attendance_finalized INTEGER NOT NULL DEFAULT 0 CHECK (attendance_finalized IN (0, 1)),
-      created_at TEXT NOT NULL,
-      updated_at TEXT NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS guest_seats (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
-      seat_no INTEGER NOT NULL,
-      guest_name TEXT NOT NULL,
-      note TEXT,
-      created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
-      created_at TEXT NOT NULL,
-      UNIQUE(session_id, seat_no)
-    );
-
-    CREATE TABLE IF NOT EXISTS email_invitations (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
-      email TEXT NOT NULL COLLATE NOCASE,
-      user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
-      registration_id INTEGER REFERENCES registrations(id) ON DELETE SET NULL,
-      preferred_seat_no INTEGER,
-      status TEXT NOT NULL DEFAULT 'SENT' CHECK (status IN ('SENT', 'ACCEPTED', 'EXPIRED', 'CANCELLED')),
-      invited_by INTEGER NOT NULL REFERENCES users(id),
-      created_at TEXT NOT NULL
-    );
-
-    CREATE UNIQUE INDEX IF NOT EXISTS idx_email_invite_session_email
-      ON email_invitations(session_id, email);
-
-    CREATE TABLE IF NOT EXISTS registrations (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-      session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
-      status TEXT NOT NULL CHECK (
-        status IN (
-          'WAITLISTED',
-          'INVITED',
-          'CONFIRMED',
-          'ATTENDED',
-          'NO_SHOW',
-          'CANCELLED',
-          'EXPIRED'
-        )
-      ),
-      waitlist_no INTEGER,
-      seat_no INTEGER,
-      invite_expires_at TEXT,
-      invited_at TEXT,
-      confirmed_at TEXT,
-      attended_at TEXT,
-      cancelled_at TEXT,
-      created_at TEXT NOT NULL,
-      updated_at TEXT NOT NULL
-    );
-
-    CREATE UNIQUE INDEX IF NOT EXISTS idx_reg_active_user_session
-      ON registrations(user_id, session_id)
-      WHERE status IN ('WAITLISTED', 'INVITED', 'CONFIRMED', 'ATTENDED', 'NO_SHOW');
-
-    CREATE UNIQUE INDEX IF NOT EXISTS uq_session_seat_active
-      ON registrations(session_id, seat_no)
-      WHERE status IN ('CONFIRMED', 'INVITED', 'ATTENDED', 'NO_SHOW')
-        AND seat_no IS NOT NULL;
-
-    CREATE INDEX IF NOT EXISTS idx_reg_session_status
-      ON registrations(session_id, status, waitlist_no);
-
-    CREATE INDEX IF NOT EXISTS idx_reg_invited_expiry
-      ON registrations(status, invite_expires_at)
-      WHERE status = 'INVITED';
-
-    CREATE TABLE IF NOT EXISTS registration_history (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      registration_id INTEGER NOT NULL REFERENCES registrations(id) ON DELETE CASCADE,
-      session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
-      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-      old_status TEXT,
-      new_status TEXT NOT NULL,
-      actor_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
-      actor_type TEXT NOT NULL CHECK (actor_type IN ('SV', 'BTC', 'SYSTEM')),
-      reason TEXT,
-      created_at TEXT NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS session_changes (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
-      field_name TEXT NOT NULL,
-      old_value TEXT NOT NULL,
-      new_value TEXT NOT NULL,
-      changed_by INTEGER NOT NULL REFERENCES users(id),
-      created_at TEXT NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS notifications (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-      session_id INTEGER REFERENCES sessions(id) ON DELETE CASCADE,
-      registration_id INTEGER REFERENCES registrations(id) ON DELETE SET NULL,
-      type TEXT NOT NULL CHECK (
-        type IN (
-          'WAITLIST_INVITED',
-          'INVITE_EXPIRED',
-          'SCHEDULE_CHANGED',
-          'REGISTRATION_CONFIRMED',
-          'INVITE_CONFIRMED',
-          'INVITE_DECLINED'
-        )
-      ),
-      title TEXT NOT NULL,
-      message TEXT NOT NULL,
-      is_read INTEGER NOT NULL DEFAULT 0 CHECK (is_read IN (0, 1)),
-      created_at TEXT NOT NULL
-    );
-
-    CREATE INDEX IF NOT EXISTS idx_notifications_user_created
-      ON notifications(user_id, is_read, created_at DESC);
-  `);
-
-  // Safe migrations for existing databases
-  const wsCols = db.prepare(`PRAGMA table_info(workshops)`).all();
-  if (!wsCols.some((c) => c.name === 'status')) {
-    db.exec(`ALTER TABLE workshops ADD COLUMN status TEXT NOT NULL DEFAULT 'PUBLISHED';`);
-  }
-
-  const sessCols = db.prepare(`PRAGMA table_info(sessions)`).all();
-  if (!sessCols.some((c) => c.name === 'seat_rows')) {
-    db.exec(`ALTER TABLE sessions ADD COLUMN seat_rows INTEGER NOT NULL DEFAULT 4;`);
-  }
-  if (!sessCols.some((c) => c.name === 'seat_cols')) {
-    db.exec(`ALTER TABLE sessions ADD COLUMN seat_cols INTEGER NOT NULL DEFAULT 6;`);
-  }
-
-  const regCols = db.prepare(`PRAGMA table_info(registrations)`).all();
-  if (!regCols.some((c) => c.name === 'seat_no')) {
-    db.exec(`ALTER TABLE registrations ADD COLUMN seat_no INTEGER;`);
-  }
-
-  const emailInvCols = db.prepare(`PRAGMA table_info(email_invitations)`).all();
-  if (!emailInvCols.some((c) => c.name === 'preferred_seat_no')) {
-    db.exec(`ALTER TABLE email_invitations ADD COLUMN preferred_seat_no INTEGER;`);
-  }
-
-  const emailInvSql = db
-    .prepare(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'email_invitations'`)
-    .get()?.sql;
-  if (emailInvSql && !emailInvSql.includes('CANCELLED')) {
-    db.exec(`
-      PRAGMA foreign_keys = OFF;
-      CREATE TABLE email_invitations_new (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
-        email TEXT NOT NULL COLLATE NOCASE,
-        user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
-        registration_id INTEGER REFERENCES registrations(id) ON DELETE SET NULL,
-        preferred_seat_no INTEGER,
-        status TEXT NOT NULL DEFAULT 'SENT' CHECK (status IN ('SENT', 'ACCEPTED', 'EXPIRED', 'CANCELLED')),
-        invited_by INTEGER NOT NULL REFERENCES users(id),
-        created_at TEXT NOT NULL
+  const existingTypes = await db
+    .collection('session_types')
+    .find({}, { projection: { name: 1 } })
+    .toArray();
+  const typeSet = new Set(existingTypes.map((t) => t.name));
+  for (const name of DEFAULT_SESSION_TYPES) {
+    if (!typeSet.has(name)) {
+      const id = await getNextSeq(db, 'session_types');
+      await db.collection('session_types').updateOne(
+        { name },
+        { $setOnInsert: { id, name, active: 1 } },
+        { upsert: true }
       );
-      INSERT INTO email_invitations_new (id, session_id, email, user_id, registration_id, preferred_seat_no, status, invited_by, created_at)
-      SELECT id, session_id, email, user_id, registration_id, preferred_seat_no, status, invited_by, created_at FROM email_invitations;
-      DROP TABLE email_invitations;
-      ALTER TABLE email_invitations_new RENAME TO email_invitations;
-      CREATE UNIQUE INDEX IF NOT EXISTS idx_email_invite_session_email ON email_invitations(session_id, email);
-      PRAGMA foreign_keys = ON;
-    `);
-  }
-
-  const notifSql = db
-    .prepare(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'notifications'`)
-    .get()?.sql;
-  if (notifSql && !notifSql.includes('INVITE_DECLINED')) {
-    db.exec(`
-      PRAGMA foreign_keys = OFF;
-      CREATE TABLE notifications_new (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-        session_id INTEGER REFERENCES sessions(id) ON DELETE CASCADE,
-        registration_id INTEGER REFERENCES registrations(id) ON DELETE SET NULL,
-        type TEXT NOT NULL CHECK (
-          type IN (
-            'WAITLIST_INVITED',
-            'INVITE_EXPIRED',
-            'SCHEDULE_CHANGED',
-            'REGISTRATION_CONFIRMED',
-            'INVITE_CONFIRMED',
-            'INVITE_DECLINED'
-          )
-        ),
-        title TEXT NOT NULL,
-        message TEXT NOT NULL,
-        is_read INTEGER NOT NULL DEFAULT 0 CHECK (is_read IN (0, 1)),
-        created_at TEXT NOT NULL
-      );
-      INSERT INTO notifications_new (id, user_id, session_id, registration_id, type, title, message, is_read, created_at)
-      SELECT id, user_id, session_id, registration_id, type, title, message, is_read, created_at FROM notifications;
-      DROP TABLE notifications;
-      ALTER TABLE notifications_new RENAME TO notifications;
-      CREATE INDEX IF NOT EXISTS idx_notifications_user_created ON notifications(user_id, is_read, created_at DESC);
-      PRAGMA foreign_keys = ON;
-    `);
-  }
-
-  // Backfill seat_no before creating/enforcing unique seat index if legacy rows lacked seat_no
-  const sessionsNeedingSeatBackfill = db
-    .prepare(
-      `SELECT DISTINCT session_id
-       FROM registrations
-       WHERE status IN ('CONFIRMED', 'INVITED', 'ATTENDED', 'NO_SHOW')
-         AND seat_no IS NULL`
-    )
-    .all();
-
-  if (sessionsNeedingSeatBackfill.length > 0) {
-    const updateSeatStmt = db.prepare(
-      `UPDATE registrations SET seat_no = ? WHERE id = ?`
-    );
-    for (const { session_id: sid } of sessionsNeedingSeatBackfill) {
-      const holders = db
-        .prepare(
-          `SELECT id, seat_no
-           FROM registrations
-           WHERE session_id = ?
-             AND status IN ('CONFIRMED', 'INVITED', 'ATTENDED', 'NO_SHOW')
-           ORDER BY created_at ASC, id ASC`
-        )
-        .all(sid);
-      const used = new Set(holders.filter((h) => h.seat_no != null).map((h) => h.seat_no));
-      let nextSeat = 1;
-      for (const h of holders) {
-        if (h.seat_no == null) {
-          while (used.has(nextSeat)) nextSeat += 1;
-          updateSeatStmt.run(nextSeat, h.id);
-          used.add(nextSeat);
-        }
-      }
     }
   }
 
-  // Recreate capacity triggers to account for guest_seats
-  db.exec(`
-    DROP TRIGGER IF EXISTS trg_br01_insert_capacity;
-    DROP TRIGGER IF EXISTS trg_br01_update_capacity;
-    DROP TRIGGER IF EXISTS trg_br08_reduce_capacity;
-
-    CREATE TRIGGER trg_br01_insert_capacity
-    BEFORE INSERT ON registrations
-    WHEN NEW.status IN ('CONFIRMED', 'INVITED', 'ATTENDED', 'NO_SHOW')
-    BEGIN
-      SELECT CASE
-        WHEN (
-          (SELECT COUNT(*)
-           FROM registrations
-           WHERE session_id = NEW.session_id
-             AND status IN ('CONFIRMED', 'INVITED', 'ATTENDED', 'NO_SHOW'))
-          +
-          (SELECT COUNT(*)
-           FROM guest_seats
-           WHERE session_id = NEW.session_id)
-        ) >= (
-          SELECT capacity FROM sessions WHERE id = NEW.session_id
-        )
-        THEN RAISE(ABORT, 'OVER_CAPACITY')
-      END;
-    END;
-
-    CREATE TRIGGER trg_br01_update_capacity
-    BEFORE UPDATE OF status ON registrations
-    WHEN NEW.status IN ('CONFIRMED', 'INVITED', 'ATTENDED', 'NO_SHOW')
-      AND OLD.status NOT IN ('CONFIRMED', 'INVITED', 'ATTENDED', 'NO_SHOW')
-    BEGIN
-      SELECT CASE
-        WHEN (
-          (SELECT COUNT(*)
-           FROM registrations
-           WHERE session_id = NEW.session_id
-             AND status IN ('CONFIRMED', 'INVITED', 'ATTENDED', 'NO_SHOW'))
-          +
-          (SELECT COUNT(*)
-           FROM guest_seats
-           WHERE session_id = NEW.session_id)
-        ) >= (
-          SELECT capacity FROM sessions WHERE id = NEW.session_id
-        )
-        THEN RAISE(ABORT, 'OVER_CAPACITY')
-      END;
-    END;
-
-    CREATE TRIGGER trg_br08_reduce_capacity
-    BEFORE UPDATE OF capacity ON sessions
-    WHEN NEW.capacity < OLD.capacity
-    BEGIN
-      SELECT CASE
-        WHEN NEW.capacity < (
-          (SELECT COUNT(*)
-           FROM registrations
-           WHERE session_id = NEW.id
-             AND status IN ('CONFIRMED', 'INVITED', 'ATTENDED', 'NO_SHOW'))
-          +
-          (SELECT COUNT(*)
-           FROM guest_seats
-           WHERE session_id = NEW.id)
-        )
-        THEN RAISE(ABORT, 'CAPACITY_BELOW_OCCUPIED')
-      END;
-    END;
-  `);
-
-  // Seed default lookup options idempotently
-  const insertType = db.prepare(`INSERT OR IGNORE INTO session_types (name, active) VALUES (?, 1)`);
-  for (const name of DEFAULT_SESSION_TYPES) {
-    insertType.run(name);
-  }
-  const insertLoc = db.prepare(
-    `INSERT OR IGNORE INTO locations (name, capacity_hint, active) VALUES (?, ?, 1)`
-  );
+  const existingLocs = await db
+    .collection('locations')
+    .find({}, { projection: { name: 1 } })
+    .toArray();
+  const locSet = new Set(existingLocs.map((l) => l.name));
   for (const loc of DEFAULT_LOCATIONS) {
-    insertLoc.run(loc.name, loc.capacity_hint);
+    if (!locSet.has(loc.name)) {
+      const id = await getNextSeq(db, 'locations');
+      await db.collection('locations').updateOne(
+        { name: loc.name },
+        { $setOnInsert: { id, name: loc.name, capacity_hint: loc.capacity_hint, active: 1 } },
+        { upsert: true }
+      );
+    }
   }
 }
 
-export function seedDatabaseIfEmpty(db) {
-  const existingCount = db.prepare('SELECT COUNT(*) as cnt FROM users').get().cnt;
+export async function clearDatabaseForSeed(db) {
+  await Promise.all([
+    db.collection('notifications').deleteMany({}),
+    db.collection('session_changes').deleteMany({}),
+    db.collection('registration_history').deleteMany({}),
+    db.collection('email_invitations').deleteMany({}),
+    db.collection('registrations').deleteMany({}),
+    db.collection('guest_seats').deleteMany({}),
+    db.collection('sessions').deleteMany({}),
+    db.collection('workshops').deleteMany({}),
+    db.collection('users').deleteMany({}),
+    db.collection('counters').deleteMany({}),
+  ]);
+  await initSchema(db);
+}
+
+export async function seedDatabaseIfEmpty(db) {
+  const existingCount = await db.collection('users').countDocuments();
   if (existingCount > 0) return false;
 
   const now = new Date();
@@ -439,430 +223,351 @@ export function seedDatabaseIfEmpty(db) {
 
   const defaultHash = hashPassword('123456');
 
-  db.exec('BEGIN IMMEDIATE');
-  try {
-    const insertUser = db.prepare(`
-      INSERT INTO users (full_name, email, password_hash, role, student_code, created_at)
-      VALUES (?, ?, ?, ?, ?, ?)
-    `);
+  const usersDocs = [];
+  const makeUser = (fullName, email, role, studentCode, createdAt) => {
+    const id = usersDocs.length + 1;
+    usersDocs.push({
+      id,
+      full_name: fullName,
+      email,
+      email_lower: email.toLowerCase(),
+      password_hash: defaultHash,
+      role,
+      student_code: studentCode,
+      created_at: createdAt,
+    });
+    return id;
+  };
 
-    const btc1 = Number(
-      insertUser.run(
-        'TS. Nguyễn Minh Quân',
-        'btc@workshop.edu.vn',
-        defaultHash,
-        'BTC',
-        null,
-        iso(-10080)
-      ).lastInsertRowid
-    );
-    insertUser.run(
-      'ThS. Trần Thu Hà',
-      'btc2@workshop.edu.vn',
-      defaultHash,
-      'BTC',
-      null,
-      iso(-10080)
-    );
+  const btc1 = makeUser('TS. Nguyễn Minh Quân', 'btc@workshop.edu.vn', 'BTC', null, iso(-10080));
+  makeUser('ThS. Trần Thu Hà', 'btc2@workshop.edu.vn', 'BTC', null, iso(-10080));
 
-    const sv1 = Number(
-      insertUser.run(
-        'Lê Hoàng Nam',
-        'sv1@student.edu.vn',
-        defaultHash,
+  const sv1 = makeUser('Lê Hoàng Nam', 'sv1@student.edu.vn', 'SV', 'SE000000', iso(-8000));
+  const sv2 = makeUser('Phạm Ngọc Ánh', 'sv2@student.edu.vn', 'SV', '2212002', iso(-7900));
+  const sv3 = makeUser('Võ Minh Khôi', 'sv3@student.edu.vn', 'SV', '2212003', iso(-7800));
+  const sv4 = makeUser('Đặng Thảo Vy', 'sv4@student.edu.vn', 'SV', '2212004', iso(-7700));
+  const sv5 = makeUser('Bùi Quốc Bảo', 'sv5@student.edu.vn', 'SV', '2212005', iso(-7600));
+  const sv6 = makeUser('Hoàng Mai Linh', 'sv6@student.edu.vn', 'SV', '2212006', iso(-7500));
+
+  const extraStudents = [];
+  for (let i = 7; i <= 24; i += 1) {
+    extraStudents.push(
+      makeUser(
+        `Sinh viên Mẫu ${i}`,
+        `sv${i}@student.edu.vn`,
         'SV',
-        'SE000000',
-        iso(-8000)
-      ).lastInsertRowid
-    );
-    const sv2 = Number(
-      insertUser.run(
-        'Phạm Ngọc Ánh',
-        'sv2@student.edu.vn',
-        defaultHash,
-        'SV',
-        '2212002',
-        iso(-7900)
-      ).lastInsertRowid
-    );
-    const sv3 = Number(
-      insertUser.run(
-        'Võ Minh Khôi',
-        'sv3@student.edu.vn',
-        defaultHash,
-        'SV',
-        '2212003',
-        iso(-7800)
-      ).lastInsertRowid
-    );
-    const sv4 = Number(
-      insertUser.run(
-        'Đặng Thảo Vy',
-        'sv4@student.edu.vn',
-        defaultHash,
-        'SV',
-        '2212004',
-        iso(-7700)
-      ).lastInsertRowid
-    );
-    const sv5 = Number(
-      insertUser.run(
-        'Bùi Quốc Bảo',
-        'sv5@student.edu.vn',
-        defaultHash,
-        'SV',
-        '2212005',
-        iso(-7600)
-      ).lastInsertRowid
-    );
-    const sv6 = Number(
-      insertUser.run(
-        'Hoàng Mai Linh',
-        'sv6@student.edu.vn',
-        defaultHash,
-        'SV',
-        '2212006',
-        iso(-7500)
-      ).lastInsertRowid
-    );
-
-    // Extra students to fill s1 (capacity 20) realistically for waitlist demonstration
-    const extraStudents = [];
-    for (let i = 7; i <= 24; i += 1) {
-      const uid = Number(
-        insertUser.run(
-          `Sinh viên Mẫu ${i}`,
-          `sv${i}@student.edu.vn`,
-          defaultHash,
-          'SV',
-          `2212${String(i).padStart(3, '0')}`,
-          iso(-7400 + i * 10)
-        ).lastInsertRowid
-      );
-      extraStudents.push(uid);
-    }
-
-    const insertWorkshop = db.prepare(`
-      INSERT INTO workshops (title, description, speaker, status, created_by, created_at, updated_at)
-      VALUES (?, ?, ?, 'PUBLISHED', ?, ?, ?)
-    `);
-
-    const ws1 = Number(
-      insertWorkshop.run(
-        'Thiết kế Hệ thống Phân tán & Xử lý Đồng thời',
-        'Thực hành xây dựng kiến trúc dịch vụ chịu tải cao, kiểm soát giao dịch đồng thời và tối ưu hóa cơ sở dữ liệu.',
-        'TS. Nguyễn Minh Quân',
-        btc1,
-        iso(-4320),
-        iso(-4320)
-      ).lastInsertRowid
-    );
-
-    const ws2 = Number(
-      insertWorkshop.run(
-        'Ứng dụng Mô hình Ngôn ngữ Lớn trong Sản phẩm Phần mềm',
-        'Triển khai hệ thống truy xuất tri thức RAG, tích hợp công cụ và đánh giá chất lượng phản hồi trên môi trường thực tế.',
-        'KS. Vũ Hải Đăng',
-        btc1,
-        iso(-2880),
-        iso(-2880)
-      ).lastInsertRowid
-    );
-
-    const ws3 = Number(
-      insertWorkshop.run(
-        'Kiểm thử Tự động & Đảm bảo Chất lượng Phần mềm',
-        'Phương pháp thiết kế kịch bản kiểm thử tích hợp, kiểm thử tải và tự động hóa quy trình CI/CD.',
-        'ThS. Trần Thu Hà',
-        btc1,
-        iso(-7200),
-        iso(-7200)
-      ).lastInsertRowid
-    );
-
-    const insertSession = db.prepare(`
-      INSERT INTO sessions (
-        workshop_id, label, start_at, end_at, reg_open_at, reg_close_at,
-        location, capacity, seat_rows, seat_cols, invite_window_minutes, attendance_finalized, created_at, updated_at
+        `2212${String(i).padStart(3, '0')}`,
+        iso(-7400 + i * 10)
       )
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `);
-
-    // s1: FULL (capacity 20: 2 guest + 17 confirmed + 1 invited = 20, plus 2 waitlisted)
-    const s1 = Number(
-      insertSession.run(
-        ws1,
-        'Ca 1 — Sáng Thứ Bảy',
-        iso(2880),
-        iso(3060),
-        iso(-1440),
-        iso(2760),
-        'Phòng Lab B1-302, Tòa B1',
-        20,
-        4,
-        6,
-        1440,
-        0,
-        iso(-2880),
-        iso(-2880)
-      ).lastInsertRowid
     );
-
-    // s2: OPEN (capacity 24: 2 confirmed, 22 free) - afternoon same day (non-overlapping)
-    const s2 = Number(
-      insertSession.run(
-        ws1,
-        'Ca 2 — Chiều Thứ Bảy',
-        iso(3120),
-        iso(3300),
-        iso(-1440),
-        iso(3000),
-        'Hội trường A2-105, Tòa A2',
-        24,
-        4,
-        6,
-        1440,
-        0,
-        iso(-2880),
-        iso(-2880)
-      ).lastInsertRowid
-    );
-
-    // s3: UPCOMING (not open yet, allows BTC guest seat editing!) - capacity 24, 2 guest seats
-    const s3 = Number(
-      insertSession.run(
-        ws2,
-        'Ca 1 — Sáng Chủ Nhật',
-        iso(4320),
-        iso(4500),
-        iso(360),
-        iso(4200),
-        'Phòng Seminar C4-201',
-        24,
-        4,
-        6,
-        1440,
-        0,
-        iso(-1440),
-        iso(-1440)
-      ).lastInsertRowid
-    );
-
-    // s3b: OPEN & overlaps s2 (3150..3330) so overlap guard can be tested right away in UI!
-    const s3b = Number(
-      insertSession.run(
-        ws2,
-        'Ca 2 — Chiều Thứ Bảy',
-        iso(3150),
-        iso(3330),
-        iso(-720),
-        iso(3000),
-        'Phòng Hội thảo D1-101',
-        20,
-        4,
-        6,
-        1440,
-        0,
-        iso(-1440),
-        iso(-1440)
-      ).lastInsertRowid
-    );
-
-    // s4: ONGOING (now is inside [-30, +120], duration 150 min)
-    const s4 = Number(
-      insertSession.run(
-        ws2,
-        'Ca 2 — Chiều Thứ Ba',
-        iso(-30),
-        iso(120),
-        iso(-2880),
-        iso(-60),
-        'Phòng Hội thảo D1-101',
-        20,
-        4,
-        6,
-        1440,
-        0,
-        iso(-2880),
-        iso(-2880)
-      ).lastInsertRowid
-    );
-
-    // s5: ENDED (duration 180 min)
-    const s5 = Number(
-      insertSession.run(
-        ws3,
-        'Ca 1 — Chiều Thứ Sáu',
-        iso(-1500),
-        iso(-1320),
-        iso(-5760),
-        iso(-1620),
-        'Phòng Lab B1-405',
-        20,
-        4,
-        6,
-        1440,
-        1,
-        iso(-5760),
-        iso(-1320)
-      ).lastInsertRowid
-    );
-
-    // Seed guest seats (seats 1 & 2 on s1, seats 1 & 2 on s3)
-    const insertGuest = db.prepare(`
-      INSERT INTO guest_seats (session_id, seat_no, guest_name, note, created_by, created_at)
-      VALUES (?, ?, ?, ?, ?, ?)
-    `);
-    insertGuest.run(s1, 1, 'PGS.TS. Trần Văn Hùng', 'Diễn giả khách mời', btc1, iso(-2000));
-    insertGuest.run(s1, 2, 'Chị Lê Minh Tâm', 'Đại diện doanh nghiệp', btc1, iso(-2000));
-    insertGuest.run(s3, 1, 'TS. Phạm Anh Tú', 'Khách mời chuyên môn', btc1, iso(-1000));
-    insertGuest.run(s3, 2, 'Anh Đỗ Quang Huy', 'Cố vấn kỹ thuật', btc1, iso(-1000));
-
-    const insertReg = db.prepare(`
-      INSERT INTO registrations (
-        user_id, session_id, status, waitlist_no, seat_no, invite_expires_at,
-        invited_at, confirmed_at, attended_at, cancelled_at, created_at, updated_at
-      )
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `);
-
-    const insertHistory = db.prepare(`
-      INSERT INTO registration_history (
-        registration_id, session_id, user_id, old_status, new_status, actor_id, actor_type, reason, created_at
-      )
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `);
-
-    const insertNotif = db.prepare(`
-      INSERT INTO notifications (
-        user_id, session_id, registration_id, type, title, message, is_read, created_at
-      )
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    `);
-
-    // s1: seat 1,2 = guest. seat 3 = sv1 CONFIRMED. seat 4 = sv2 INVITED. seats 5..20 (16 seats) = extraStudents[0..15] CONFIRMED
-    const r1 = Number(
-      insertReg.run(sv1, s1, 'CONFIRMED', null, 3, null, null, iso(-1200), null, null, iso(-1200), iso(-1200)).lastInsertRowid
-    );
-    insertHistory.run(r1, s1, sv1, null, 'CONFIRMED', sv1, 'SV', 'Đăng ký chỗ thành công', iso(-1200));
-
-    for (let i = 0; i < 16; i += 1) {
-      const uid = extraStudents[i];
-      const seatNo = i + 5;
-      const rid = Number(
-        insertReg.run(uid, s1, 'CONFIRMED', null, seatNo, null, null, iso(-1180 + i), null, null, iso(-1180 + i), iso(-1180 + i)).lastInsertRowid
-      );
-      insertHistory.run(rid, s1, uid, null, 'CONFIRMED', uid, 'SV', 'Đăng ký chỗ thành công', iso(-1180 + i));
-    }
-
-    const r1Cancel = Number(
-      insertReg.run(sv6, s1, 'CANCELLED', null, null, null, null, iso(-1150), null, iso(-60), iso(-1150), iso(-60)).lastInsertRowid
-    );
-    insertHistory.run(r1Cancel, s1, sv6, null, 'CONFIRMED', sv6, 'SV', 'Đăng ký chỗ thành công', iso(-1150));
-    insertHistory.run(r1Cancel, s1, sv6, 'CONFIRMED', 'CANCELLED', sv6, 'SV', 'Hủy đăng ký', iso(-60));
-
-    const r2 = Number(
-      insertReg.run(sv2, s1, 'INVITED', null, 4, iso(1380), iso(-60), null, null, null, iso(-1100), iso(-60)).lastInsertRowid
-    );
-    insertHistory.run(r2, s1, sv2, null, 'WAITLISTED', sv2, 'SV', 'Vào danh sách chờ (#1)', iso(-1100));
-    insertHistory.run(r2, s1, sv2, 'WAITLISTED', 'INVITED', null, 'SYSTEM', 'Mời nhận chỗ từ danh sách chờ', iso(-60));
-    insertNotif.run(
-      sv2,
-      s1,
-      r2,
-      'WAITLIST_INVITED',
-      'Lời mời xác nhận chỗ tham dự',
-      'Ca "Ca 1 — Sáng Thứ Bảy" (Thiết kế Hệ thống Phân tán & Xử lý Đồng thời) hiện có chỗ trống dành cho bạn. Vui lòng xác nhận trước thời hạn.',
-      0,
-      iso(-60)
-    );
-
-    const r3 = Number(
-      insertReg.run(sv3, s1, 'WAITLISTED', 1, null, null, null, null, null, null, iso(-1000), iso(-60)).lastInsertRowid
-    );
-    insertHistory.run(r3, s1, sv3, null, 'WAITLISTED', sv3, 'SV', 'Vào danh sách chờ', iso(-1000));
-
-    const r4 = Number(
-      insertReg.run(sv4, s1, 'WAITLISTED', 2, null, null, null, null, null, null, iso(-900), iso(-60)).lastInsertRowid
-    );
-    insertHistory.run(r4, s1, sv4, null, 'WAITLISTED', sv4, 'SV', 'Vào danh sách chờ', iso(-900));
-
-    // s2: sv4 & sv5 confirmed
-    const r5 = Number(
-      insertReg.run(sv4, s2, 'CONFIRMED', null, 1, null, null, iso(-800), null, null, iso(-800), iso(-800)).lastInsertRowid
-    );
-    insertHistory.run(r5, s2, sv4, null, 'CONFIRMED', sv4, 'SV', 'Đăng ký chỗ thành công', iso(-800));
-
-    const r6 = Number(
-      insertReg.run(sv5, s2, 'CONFIRMED', null, 2, null, null, iso(-750), null, null, iso(-750), iso(-750)).lastInsertRowid
-    );
-    insertHistory.run(r6, s2, sv5, null, 'CONFIRMED', sv5, 'SV', 'Đăng ký chỗ thành công', iso(-750));
-
-    // s3b: sv1 confirmed so overlap with s2 (3120..3300 vs 3150..3330) triggers if sv1 tries s2!
-    const r7 = Number(
-      insertReg.run(sv1, s3b, 'CONFIRMED', null, 1, null, null, iso(-500), null, null, iso(-500), iso(-500)).lastInsertRowid
-    );
-    insertHistory.run(r7, s3b, sv1, null, 'CONFIRMED', sv1, 'SV', 'Đăng ký chỗ thành công', iso(-500));
-
-    // s4 (ONGOING): sv1 ATTENDED, sv2 CONFIRMED, sv3 CONFIRMED
-    const r8 = Number(
-      insertReg.run(sv1, s4, 'ATTENDED', null, 1, null, null, iso(-2000), iso(-15), null, iso(-2000), iso(-15)).lastInsertRowid
-    );
-    insertHistory.run(r8, s4, sv1, null, 'CONFIRMED', sv1, 'SV', 'Đăng ký chỗ thành công', iso(-2000));
-    insertHistory.run(r8, s4, sv1, 'CONFIRMED', 'ATTENDED', btc1, 'BTC', 'Điểm danh có mặt', iso(-15));
-
-    const r9 = Number(
-      insertReg.run(sv2, s4, 'CONFIRMED', null, 2, null, null, iso(-1950), null, null, iso(-1950), iso(-1950)).lastInsertRowid
-    );
-    insertHistory.run(r9, s4, sv2, null, 'CONFIRMED', sv2, 'SV', 'Đăng ký chỗ thành công', iso(-1950));
-
-    const r10 = Number(
-      insertReg.run(sv3, s4, 'CONFIRMED', null, 3, null, null, iso(-1900), null, null, iso(-1900), iso(-1900)).lastInsertRowid
-    );
-    insertHistory.run(r10, s4, sv3, null, 'CONFIRMED', sv3, 'SV', 'Đăng ký chỗ thành công', iso(-1900));
-
-    // s5 (ENDED): sv1..sv3 ATTENDED, sv4 NO_SHOW, sv5 CANCELLED, sv6 EXPIRED
-    const r11 = Number(
-      insertReg.run(sv1, s5, 'ATTENDED', null, 1, null, null, iso(-5000), iso(-1450), null, iso(-5000), iso(-1450)).lastInsertRowid
-    );
-    insertHistory.run(r11, s5, sv1, null, 'CONFIRMED', sv1, 'SV', 'Đăng ký chỗ thành công', iso(-5000));
-    insertHistory.run(r11, s5, sv1, 'CONFIRMED', 'ATTENDED', btc1, 'BTC', 'Điểm danh có mặt', iso(-1450));
-
-    const r12 = Number(
-      insertReg.run(sv2, s5, 'ATTENDED', null, 2, null, null, iso(-4900), iso(-1445), null, iso(-4900), iso(-1445)).lastInsertRowid
-    );
-    insertHistory.run(r12, s5, sv2, null, 'CONFIRMED', sv2, 'SV', 'Đăng ký chỗ thành công', iso(-4900));
-    insertHistory.run(r12, s5, sv2, 'CONFIRMED', 'ATTENDED', btc1, 'BTC', 'Điểm danh có mặt', iso(-1445));
-
-    const r13 = Number(
-      insertReg.run(sv3, s5, 'ATTENDED', null, 3, null, null, iso(-4800), iso(-1440), null, iso(-4800), iso(-1440)).lastInsertRowid
-    );
-    insertHistory.run(r13, s5, sv3, null, 'CONFIRMED', sv3, 'SV', 'Đăng ký chỗ thành công', iso(-4800));
-    insertHistory.run(r13, s5, sv3, 'CONFIRMED', 'ATTENDED', btc1, 'BTC', 'Điểm danh có mặt', iso(-1440));
-
-    const r14 = Number(
-      insertReg.run(sv4, s5, 'NO_SHOW', null, 4, null, null, iso(-4700), null, null, iso(-4700), iso(-1320)).lastInsertRowid
-    );
-    insertHistory.run(r14, s5, sv4, null, 'CONFIRMED', sv4, 'SV', 'Đăng ký chỗ thành công', iso(-4700));
-    insertHistory.run(r14, s5, sv4, 'CONFIRMED', 'NO_SHOW', null, 'SYSTEM', 'Vắng mặt khi kết thúc ca', iso(-1320));
-
-    const r15 = Number(
-      insertReg.run(sv5, s5, 'CANCELLED', null, null, null, null, iso(-4600), null, iso(-3500), iso(-4600), iso(-3500)).lastInsertRowid
-    );
-    insertHistory.run(r15, s5, sv5, null, 'CONFIRMED', sv5, 'SV', 'Đăng ký chỗ thành công', iso(-4600));
-    insertHistory.run(r15, s5, sv5, 'CONFIRMED', 'CANCELLED', sv5, 'SV', 'Hủy đăng ký trước giờ diễn ra', iso(-3500));
-
-    const r16 = Number(
-      insertReg.run(sv6, s5, 'EXPIRED', null, null, null, iso(-3500), null, null, null, iso(-4500), iso(-2060)).lastInsertRowid
-    );
-    insertHistory.run(r16, s5, sv6, null, 'WAITLISTED', sv6, 'SV', 'Vào danh sách chờ', iso(-4500));
-    insertHistory.run(r16, s5, sv6, 'WAITLISTED', 'INVITED', null, 'SYSTEM', 'Mời nhận chỗ từ danh sách chờ', iso(-3500));
-    insertHistory.run(r16, s5, sv6, 'INVITED', 'EXPIRED', null, 'SYSTEM', 'Hết hạn xác nhận lời mời', iso(-2060));
-
-    db.exec('COMMIT');
-    return true;
-  } catch (err) {
-    db.exec('ROLLBACK');
-    throw err;
   }
+
+  const workshopsDocs = [
+    {
+      id: 1,
+      title: 'Thiết kế Hệ thống Phân tán & Xử lý Đồng thời',
+      description:
+        'Thực hành xây dựng kiến trúc dịch vụ chịu tải cao, kiểm soát giao dịch đồng thời và tối ưu hóa cơ sở dữ liệu.',
+      speaker: 'TS. Nguyễn Minh Quân',
+      status: 'PUBLISHED',
+      created_by: btc1,
+      created_at: iso(-4320),
+      updated_at: iso(-4320),
+    },
+    {
+      id: 2,
+      title: 'Ứng dụng Mô hình Ngôn ngữ Lớn trong Sản phẩm Phần mềm',
+      description:
+        'Triển khai hệ thống truy xuất tri thức RAG, tích hợp công cụ và đánh giá chất lượng phản hồi trên môi trường thực tế.',
+      speaker: 'KS. Vũ Hải Đăng',
+      status: 'PUBLISHED',
+      created_by: btc1,
+      created_at: iso(-2880),
+      updated_at: iso(-2880),
+    },
+    {
+      id: 3,
+      title: 'Kiểm thử Tự động & Đảm bảo Chất lượng Phần mềm',
+      description:
+        'Phương pháp thiết kế kịch bản kiểm thử tích hợp, kiểm thử tải và tự động hóa quy trình CI/CD.',
+      speaker: 'ThS. Trần Thu Hà',
+      status: 'PUBLISHED',
+      created_by: btc1,
+      created_at: iso(-7200),
+      updated_at: iso(-7200),
+    },
+  ];
+  const [ws1, ws2, ws3] = [1, 2, 3];
+
+  const sessionsDocs = [
+    {
+      id: 1,
+      workshop_id: ws1,
+      label: 'Ca 1 — Sáng Thứ Bảy',
+      start_at: iso(2880),
+      end_at: iso(3060),
+      reg_open_at: iso(-1440),
+      reg_close_at: iso(2760),
+      location: 'Phòng Lab B1-302, Tòa B1',
+      capacity: 20,
+      seat_rows: 4,
+      seat_cols: 6,
+      invite_window_minutes: 1440,
+      attendance_finalized: 0,
+      _tx_seq: 0,
+      created_at: iso(-2880),
+      updated_at: iso(-2880),
+    },
+    {
+      id: 2,
+      workshop_id: ws1,
+      label: 'Ca 2 — Chiều Thứ Bảy',
+      start_at: iso(3120),
+      end_at: iso(3300),
+      reg_open_at: iso(-1440),
+      reg_close_at: iso(3000),
+      location: 'Hội trường A2-105, Tòa A2',
+      capacity: 24,
+      seat_rows: 4,
+      seat_cols: 6,
+      invite_window_minutes: 1440,
+      attendance_finalized: 0,
+      _tx_seq: 0,
+      created_at: iso(-2880),
+      updated_at: iso(-2880),
+    },
+    {
+      id: 3,
+      workshop_id: ws2,
+      label: 'Ca 1 — Sáng Chủ Nhật',
+      start_at: iso(4320),
+      end_at: iso(4500),
+      reg_open_at: iso(360),
+      reg_close_at: iso(4200),
+      location: 'Phòng Seminar C4-201',
+      capacity: 24,
+      seat_rows: 4,
+      seat_cols: 6,
+      invite_window_minutes: 1440,
+      attendance_finalized: 0,
+      _tx_seq: 0,
+      created_at: iso(-1440),
+      updated_at: iso(-1440),
+    },
+    {
+      id: 4,
+      workshop_id: ws2,
+      label: 'Ca 2 — Chiều Thứ Bảy',
+      start_at: iso(3150),
+      end_at: iso(3330),
+      reg_open_at: iso(-720),
+      reg_close_at: iso(3000),
+      location: 'Phòng Hội thảo D1-101',
+      capacity: 20,
+      seat_rows: 4,
+      seat_cols: 6,
+      invite_window_minutes: 1440,
+      attendance_finalized: 0,
+      _tx_seq: 0,
+      created_at: iso(-1440),
+      updated_at: iso(-1440),
+    },
+    {
+      id: 5,
+      workshop_id: ws2,
+      label: 'Ca 2 — Chiều Thứ Ba',
+      start_at: iso(-30),
+      end_at: iso(120),
+      reg_open_at: iso(-2880),
+      reg_close_at: iso(-60),
+      location: 'Phòng Hội thảo D1-101',
+      capacity: 20,
+      seat_rows: 4,
+      seat_cols: 6,
+      invite_window_minutes: 1440,
+      attendance_finalized: 0,
+      _tx_seq: 0,
+      created_at: iso(-2880),
+      updated_at: iso(-2880),
+    },
+    {
+      id: 6,
+      workshop_id: ws3,
+      label: 'Ca 1 — Chiều Thứ Sáu',
+      start_at: iso(-1500),
+      end_at: iso(-1320),
+      reg_open_at: iso(-5760),
+      reg_close_at: iso(-1620),
+      location: 'Phòng Lab B1-405',
+      capacity: 20,
+      seat_rows: 4,
+      seat_cols: 6,
+      invite_window_minutes: 1440,
+      attendance_finalized: 1,
+      _tx_seq: 0,
+      created_at: iso(-5760),
+      updated_at: iso(-1320),
+    },
+  ];
+  const [s1, s2, s3, s3b, s4, s5] = [1, 2, 3, 4, 5, 6];
+
+  const guestSeatsDocs = [
+    { id: 1, session_id: s1, seat_no: 1, guest_name: 'PGS.TS. Trần Văn Hùng', note: 'Diễn giả khách mời', created_by: btc1, created_at: iso(-2000) },
+    { id: 2, session_id: s1, seat_no: 2, guest_name: 'Chị Lê Minh Tâm', note: 'Đại diện doanh nghiệp', created_by: btc1, created_at: iso(-2000) },
+    { id: 3, session_id: s3, seat_no: 1, guest_name: 'TS. Phạm Anh Tú', note: 'Khách mời chuyên môn', created_by: btc1, created_at: iso(-1000) },
+    { id: 4, session_id: s3, seat_no: 2, guest_name: 'Anh Đỗ Quang Huy', note: 'Cố vấn kỹ thuật', created_by: btc1, created_at: iso(-1000) },
+  ];
+
+  const regsDocs = [];
+  const historyDocs = [];
+  const notifsDocs = [];
+
+  const addReg = (userId, sessionId, status, waitlistNo, seatNo, inviteExpiresAt, invitedAt, confirmedAt, attendedAt, cancelledAt, createdAt, updatedAt) => {
+    const id = regsDocs.length + 1;
+    regsDocs.push({
+      id,
+      user_id: userId,
+      session_id: sessionId,
+      status,
+      waitlist_no: waitlistNo,
+      seat_no: seatNo,
+      invite_expires_at: inviteExpiresAt,
+      invited_at: invitedAt,
+      confirmed_at: confirmedAt,
+      attended_at: attendedAt,
+      cancelled_at: cancelledAt,
+      created_at: createdAt,
+      updated_at: updatedAt,
+    });
+    return id;
+  };
+
+  const addHist = (registrationId, sessionId, userId, oldStatus, newStatus, actorId, actorType, reason, createdAt) => {
+    historyDocs.push({
+      id: historyDocs.length + 1,
+      registration_id: registrationId,
+      session_id: sessionId,
+      user_id: userId,
+      old_status: oldStatus,
+      new_status: newStatus,
+      actor_id: actorId,
+      actor_type: actorType,
+      reason,
+      created_at: createdAt,
+    });
+  };
+
+  const addNotif = (userId, sessionId, registrationId, type, title, message, isRead, createdAt) => {
+    notifsDocs.push({
+      id: notifsDocs.length + 1,
+      user_id: userId,
+      session_id: sessionId,
+      registration_id: registrationId,
+      type,
+      title,
+      message,
+      is_read: isRead,
+      created_at: createdAt,
+    });
+  };
+
+  const r1 = addReg(sv1, s1, 'CONFIRMED', null, 3, null, null, iso(-1200), null, null, iso(-1200), iso(-1200));
+  addHist(r1, s1, sv1, null, 'CONFIRMED', sv1, 'SV', 'Đăng ký chỗ thành công', iso(-1200));
+
+  for (let i = 0; i < 16; i += 1) {
+    const uid = extraStudents[i];
+    const seatNo = i + 5;
+    const rid = addReg(uid, s1, 'CONFIRMED', null, seatNo, null, null, iso(-1180 + i), null, null, iso(-1180 + i), iso(-1180 + i));
+    addHist(rid, s1, uid, null, 'CONFIRMED', uid, 'SV', 'Đăng ký chỗ thành công', iso(-1180 + i));
+  }
+
+  const r1Cancel = addReg(sv6, s1, 'CANCELLED', null, null, null, null, iso(-1150), null, iso(-60), iso(-1150), iso(-60));
+  addHist(r1Cancel, s1, sv6, null, 'CONFIRMED', sv6, 'SV', 'Đăng ký chỗ thành công', iso(-1150));
+  addHist(r1Cancel, s1, sv6, 'CONFIRMED', 'CANCELLED', sv6, 'SV', 'Hủy đăng ký', iso(-60));
+
+  const r2 = addReg(sv2, s1, 'INVITED', null, 4, iso(1380), iso(-60), null, null, null, iso(-1100), iso(-60));
+  addHist(r2, s1, sv2, null, 'WAITLISTED', sv2, 'SV', 'Vào danh sách chờ (#1)', iso(-1100));
+  addHist(r2, s1, sv2, 'WAITLISTED', 'INVITED', null, 'SYSTEM', 'Mời nhận chỗ từ danh sách chờ', iso(-60));
+  addNotif(
+    sv2,
+    s1,
+    r2,
+    'WAITLIST_INVITED',
+    'Lời mời xác nhận chỗ tham dự',
+    'Ca "Ca 1 — Sáng Thứ Bảy" (Thiết kế Hệ thống Phân tán & Xử lý Đồng thời) hiện có chỗ trống dành cho bạn. Vui lòng xác nhận trước thời hạn.',
+    0,
+    iso(-60)
+  );
+
+  const r3 = addReg(sv3, s1, 'WAITLISTED', 1, null, null, null, null, null, null, iso(-1000), iso(-60));
+  addHist(r3, s1, sv3, null, 'WAITLISTED', sv3, 'SV', 'Vào danh sách chờ', iso(-1000));
+
+  const r4 = addReg(sv4, s1, 'WAITLISTED', 2, null, null, null, null, null, null, iso(-900), iso(-60));
+  addHist(r4, s1, sv4, null, 'WAITLISTED', sv4, 'SV', 'Vào danh sách chờ', iso(-900));
+
+  const r5 = addReg(sv4, s2, 'CONFIRMED', null, 1, null, null, iso(-800), null, null, iso(-800), iso(-800));
+  addHist(r5, s2, sv4, null, 'CONFIRMED', sv4, 'SV', 'Đăng ký chỗ thành công', iso(-800));
+
+  const r6 = addReg(sv5, s2, 'CONFIRMED', null, 2, null, null, iso(-750), null, null, iso(-750), iso(-750));
+  addHist(r6, s2, sv5, null, 'CONFIRMED', sv5, 'SV', 'Đăng ký chỗ thành công', iso(-750));
+
+  const r7 = addReg(sv1, s3b, 'CONFIRMED', null, 1, null, null, iso(-500), null, null, iso(-500), iso(-500));
+  addHist(r7, s3b, sv1, null, 'CONFIRMED', sv1, 'SV', 'Đăng ký chỗ thành công', iso(-500));
+
+  const r8 = addReg(sv1, s4, 'ATTENDED', null, 1, null, null, iso(-2000), iso(-15), null, iso(-2000), iso(-15));
+  addHist(r8, s4, sv1, null, 'CONFIRMED', sv1, 'SV', 'Đăng ký chỗ thành công', iso(-2000));
+  addHist(r8, s4, sv1, 'CONFIRMED', 'ATTENDED', btc1, 'BTC', 'Điểm danh có mặt', iso(-15));
+
+  const r9 = addReg(sv2, s4, 'CONFIRMED', null, 2, null, null, iso(-1950), null, null, iso(-1950), iso(-1950));
+  addHist(r9, s4, sv2, null, 'CONFIRMED', sv2, 'SV', 'Đăng ký chỗ thành công', iso(-1950));
+
+  const r10 = addReg(sv3, s4, 'CONFIRMED', null, 3, null, null, iso(-1900), null, null, iso(-1900), iso(-1900));
+  addHist(r10, s4, sv3, null, 'CONFIRMED', sv3, 'SV', 'Đăng ký chỗ thành công', iso(-1900));
+
+  const r11 = addReg(sv1, s5, 'ATTENDED', null, 1, null, null, iso(-5000), iso(-1450), null, iso(-5000), iso(-1450));
+  addHist(r11, s5, sv1, null, 'CONFIRMED', sv1, 'SV', 'Đăng ký chỗ thành công', iso(-5000));
+  addHist(r11, s5, sv1, 'CONFIRMED', 'ATTENDED', btc1, 'BTC', 'Điểm danh có mặt', iso(-1450));
+
+  const r12 = addReg(sv2, s5, 'ATTENDED', null, 2, null, null, iso(-4900), iso(-1445), null, iso(-4900), iso(-1445));
+  addHist(r12, s5, sv2, null, 'CONFIRMED', sv2, 'SV', 'Đăng ký chỗ thành công', iso(-4900));
+  addHist(r12, s5, sv2, 'CONFIRMED', 'ATTENDED', btc1, 'BTC', 'Điểm danh có mặt', iso(-1445));
+
+  const r13 = addReg(sv3, s5, 'ATTENDED', null, 3, null, null, iso(-4800), iso(-1440), null, iso(-4800), iso(-1440));
+  addHist(r13, s5, sv3, null, 'CONFIRMED', sv3, 'SV', 'Đăng ký chỗ thành công', iso(-4800));
+  addHist(r13, s5, sv3, 'CONFIRMED', 'ATTENDED', btc1, 'BTC', 'Điểm danh có mặt', iso(-1440));
+
+  const r14 = addReg(sv4, s5, 'NO_SHOW', null, 4, null, null, iso(-4700), null, null, iso(-4700), iso(-1320));
+  addHist(r14, s5, sv4, null, 'CONFIRMED', sv4, 'SV', 'Đăng ký chỗ thành công', iso(-4700));
+  addHist(r14, s5, sv4, 'CONFIRMED', 'NO_SHOW', null, 'SYSTEM', 'Vắng mặt khi kết thúc ca', iso(-1320));
+
+  const r15 = addReg(sv5, s5, 'CANCELLED', null, null, null, null, iso(-4600), null, iso(-3500), iso(-4600), iso(-3500));
+  addHist(r15, s5, sv5, null, 'CONFIRMED', sv5, 'SV', 'Đăng ký chỗ thành công', iso(-4600));
+  addHist(r15, s5, sv5, 'CONFIRMED', 'CANCELLED', sv5, 'SV', 'Hủy đăng ký trước giờ diễn ra', iso(-3500));
+
+  const r16 = addReg(sv6, s5, 'EXPIRED', null, null, null, iso(-3500), null, null, null, iso(-4500), iso(-2060));
+  addHist(r16, s5, sv6, null, 'WAITLISTED', sv6, 'SV', 'Vào danh sách chờ', iso(-4500));
+  addHist(r16, s5, sv6, 'WAITLISTED', 'INVITED', null, 'SYSTEM', 'Mời nhận chỗ từ danh sách chờ', iso(-3500));
+  addHist(r16, s5, sv6, 'INVITED', 'EXPIRED', null, 'SYSTEM', 'Hết hạn xác nhận lời mời', iso(-2060));
+
+  await Promise.all([
+    db.collection('users').insertMany(usersDocs),
+    db.collection('workshops').insertMany(workshopsDocs),
+    db.collection('sessions').insertMany(sessionsDocs),
+    db.collection('guest_seats').insertMany(guestSeatsDocs),
+    db.collection('registrations').insertMany(regsDocs),
+    db.collection('registration_history').insertMany(historyDocs),
+    notifsDocs.length > 0 ? db.collection('notifications').insertMany(notifsDocs) : Promise.resolve(),
+  ]);
+
+  await Promise.all([
+    setSeqMin(db, 'users', usersDocs.length),
+    setSeqMin(db, 'workshops', workshopsDocs.length),
+    setSeqMin(db, 'sessions', sessionsDocs.length),
+    setSeqMin(db, 'guest_seats', guestSeatsDocs.length),
+    setSeqMin(db, 'registrations', regsDocs.length),
+    setSeqMin(db, 'registration_history', historyDocs.length),
+    setSeqMin(db, 'notifications', notifsDocs.length),
+  ]);
+
+  return true;
 }

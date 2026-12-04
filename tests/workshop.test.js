@@ -1,7 +1,9 @@
-import { describe, it, beforeEach, afterEach } from 'node:test';
+import { describe, it, before, after, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { createDatabase } from '../server/db.js';
+import crypto from 'node:crypto';
+import { MongoMemoryReplSet } from 'mongodb-memory-server';
+import { connectDatabase, getNextSeq } from '../server/db.js';
 import { hashPassword, signToken } from '../server/auth.js';
 import { createApp } from '../server/app.js';
 import { createAutomationScheduler } from '../server/scheduler.js';
@@ -12,9 +14,9 @@ const LOC_1 = 'Phòng B1-201';
 const LOC_2 = 'Phòng Seminar C4-201';
 
 /**
- * Spin up an isolated in-memory SQLite DB + Express HTTP server with controllable clock.
+ * Spin up an isolated MongoDB database + Express HTTP server with controllable clock.
  */
-async function setupTestHarness(initialTimeIso = '2026-12-01T08:00:00.000Z') {
+async function setupTestHarness(mongoUri, dbName, initialTimeIso = '2026-12-01T08:00:00.000Z') {
   let currentNow = new Date(initialTimeIso);
   const getNow = () => new Date(currentNow.getTime());
   const advanceMinutes = (mins) => {
@@ -22,7 +24,7 @@ async function setupTestHarness(initialTimeIso = '2026-12-01T08:00:00.000Z') {
     return getNow();
   };
 
-  const db = createDatabase(':memory:');
+  const db = await connectDatabase({ uri: mongoUri, dbName });
   const app = createApp({ db, getNow });
   const scheduler = createAutomationScheduler(db, { intervalMs: 60_000, getNow });
 
@@ -32,21 +34,19 @@ async function setupTestHarness(initialTimeIso = '2026-12-01T08:00:00.000Z') {
   const baseUrl = `http://127.0.0.1:${address.port}`;
 
   const pwdHash = hashPassword('password123');
-  const insertUserStmt = db.prepare(`
-    INSERT INTO users (full_name, email, password_hash, role, student_code, created_at)
-    VALUES (?, ?, ?, ?, ?, ?)
-  `);
 
-  function createUser({ name, email, role = 'SV', code = null }) {
-    const res = insertUserStmt.run(
-      name,
+  async function createUser({ name, email, role = 'SV', code = null }) {
+    const id = await getNextSeq(db, 'users');
+    await db.collection('users').insertOne({
+      id,
+      full_name: name,
       email,
-      pwdHash,
+      email_lower: email.toLowerCase(),
+      password_hash: pwdHash,
       role,
-      code,
-      getNow().toISOString()
-    );
-    const id = Number(res.lastInsertRowid);
+      student_code: code,
+      created_at: getNow().toISOString(),
+    });
     const token = signToken({ sub: id, email, role, full_name: name });
     return { id, name, email, role, token };
   }
@@ -66,17 +66,36 @@ async function setupTestHarness(initialTimeIso = '2026-12-01T08:00:00.000Z') {
   async function close() {
     scheduler.stop();
     await new Promise((resolve) => server.close(resolve));
-    db.close();
+    await db.dropDatabase().catch(() => {});
+    await db.close();
   }
 
   return { db, baseUrl, api, createUser, getNow, advanceMinutes, scheduler, close };
 }
 
 describe('Hệ thống điều phối đăng ký Workshop (PRD & Design Spec)', () => {
+  let replSet = null;
+  let mongoUri = process.env.TEST_MONGODB_URI || '';
+  let testSeq = 0;
   let ctx;
 
+  before(async () => {
+    if (!mongoUri) {
+      replSet = await MongoMemoryReplSet.create({ replSet: { count: 1 } });
+      mongoUri = replSet.getUri();
+    }
+  });
+
+  after(async () => {
+    if (replSet) {
+      await replSet.stop();
+    }
+  });
+
   beforeEach(async () => {
-    ctx = await setupTestHarness('2026-12-01T08:00:00.000Z');
+    testSeq += 1;
+    const dbName = `ws_test_${crypto.randomUUID().slice(0, 8)}_${testSeq}`;
+    ctx = await setupTestHarness(mongoUri, dbName, '2026-12-01T08:00:00.000Z');
   });
 
   afterEach(async () => {
@@ -84,8 +103,8 @@ describe('Hệ thống điều phối đăng ký Workshop (PRD & Design Spec)', 
   });
 
   it('F01 & NFR03: Phân quyền chặt chẽ phía server giữa Sinh viên (SV) và Ban tổ chức (BTC)', async () => {
-    const btc = ctx.createUser({ name: 'BTC Admin', email: 'btc@test.vn', role: 'BTC' });
-    const sv = ctx.createUser({ name: 'Sinh Viên 1', email: 'sv1@test.vn', role: 'SV' });
+    const btc = await ctx.createUser({ name: 'BTC Admin', email: 'btc@test.vn', role: 'BTC' });
+    const sv = await ctx.createUser({ name: 'Sinh Viên 1', email: 'sv1@test.vn', role: 'SV' });
 
     const unauth = await ctx.api('/api/workshops');
     assert.equal(unauth.status, 401);
@@ -133,8 +152,8 @@ describe('Hệ thống điều phối đăng ký Workshop (PRD & Design Spec)', 
   });
 
   it('Spec §7 (1-4, 13): Kiểm tra ràng buộc capacity>=20, duration>=120m, speaker có chữ, seat_rows*cols>=cap, dropdown lookups', async () => {
-    const btc = ctx.createUser({ name: 'BTC', email: 'btc@test.vn', role: 'BTC' });
-    const sv = ctx.createUser({ name: 'SV', email: 'sv@test.vn', role: 'SV' });
+    const btc = await ctx.createUser({ name: 'BTC', email: 'btc@test.vn', role: 'BTC' });
+    const sv = await ctx.createUser({ name: 'SV', email: 'sv@test.vn', role: 'SV' });
 
     // Người trình bày chỉ gồm số/ký tự -> 400 INVALID_SPEAKER
     const badSpeaker = await ctx.api('/api/workshops', {
@@ -264,7 +283,7 @@ describe('Hệ thống điều phối đăng ký Workshop (PRD & Design Spec)', 
   });
 
   it('F11 & Spec §7.9 (R1): Bắn 50 request đồng thời vào ca còn 1 chỗ cuối & tranh chấp ghế cụ thể (partial UNIQUE)', async () => {
-    const btc = ctx.createUser({ name: 'BTC', email: 'btc@test.vn', role: 'BTC' });
+    const btc = await ctx.createUser({ name: 'BTC', email: 'btc@test.vn', role: 'BTC' });
 
     const wsRes = await ctx.api('/api/workshops', {
       method: 'POST',
@@ -301,7 +320,7 @@ describe('Hệ thống điều phối đăng ký Workshop (PRD & Design Spec)', 
 
     // 19 người vào trước -> còn đúng 1 chỗ cuối
     for (let i = 1; i <= 19; i++) {
-      const priorSv = ctx.createUser({ name: `Prior ${i}`, email: `prior${i}@test.vn` });
+      const priorSv = await ctx.createUser({ name: `Prior ${i}`, email: `prior${i}@test.vn` });
       const r = await ctx.api(`/api/sessions/${session50Race}/register`, {
         method: 'POST',
         token: priorSv.token,
@@ -310,8 +329,10 @@ describe('Hệ thống điều phối đăng ký Workshop (PRD & Design Spec)', 
       assert.equal(r.data.registration.status, 'CONFIRMED');
     }
 
-    const contenders = Array.from({ length: 50 }, (_, idx) =>
-      ctx.createUser({ name: `Contender ${idx + 1}`, email: `c${idx + 1}@test.vn` })
+    const contenders = await Promise.all(
+      Array.from({ length: 50 }, (_, idx) =>
+        ctx.createUser({ name: `Contender ${idx + 1}`, email: `c${idx + 1}@test.vn` })
+      )
     );
 
     const results50 = await Promise.all(
@@ -342,8 +363,8 @@ describe('Hệ thống điều phối đăng ký Workshop (PRD & Design Spec)', 
     assert.equal(detail.data.rosters.waitlisted.length, 49);
 
     // Kịch bản tranh chấp cùng 1 ghế cụ thể (seat_no = 5): 1 người 201 CONFIRMED, người thứ hai 409 SEAT_TAKEN
-    const svX = ctx.createUser({ name: 'SV X', email: 'svx@test.vn' });
-    const svY = ctx.createUser({ name: 'SV Y', email: 'svy@test.vn' });
+    const svX = await ctx.createUser({ name: 'SV X', email: 'svx@test.vn' });
+    const svY = await ctx.createUser({ name: 'SV Y', email: 'svy@test.vn' });
     const [rX, rY] = await Promise.all([
       ctx.api(`/api/sessions/${sessionSeatRace}/register`, {
         method: 'POST',
@@ -361,8 +382,8 @@ describe('Hệ thống điều phối đăng ký Workshop (PRD & Design Spec)', 
   });
 
   it('Spec §7.5 (R2, R3): Chặn trùng khung giờ nửa mở [start_at, end_at) nhưng cho phép ca liền kề', async () => {
-    const btc = ctx.createUser({ name: 'BTC', email: 'btc@test.vn', role: 'BTC' });
-    const sv = ctx.createUser({ name: 'SV Overlap', email: 'svov@test.vn' });
+    const btc = await ctx.createUser({ name: 'BTC', email: 'btc@test.vn', role: 'BTC' });
+    const sv = await ctx.createUser({ name: 'SV Overlap', email: 'svov@test.vn' });
 
     const wsRes = await ctx.api('/api/workshops', {
       method: 'POST',
@@ -432,8 +453,8 @@ describe('Hệ thống điều phối đăng ký Workshop (PRD & Design Spec)', 
   });
 
   it('Spec §7.6 (R4): Ghế khách mời chỉ sửa được trước reg_open_at, trừ vào số ghế SV và cấm SV chọn', async () => {
-    const btc = ctx.createUser({ name: 'BTC', email: 'btc@test.vn', role: 'BTC' });
-    const sv = ctx.createUser({ name: 'SV', email: 'sv@test.vn', role: 'SV' });
+    const btc = await ctx.createUser({ name: 'BTC', email: 'btc@test.vn', role: 'BTC' });
+    const sv = await ctx.createUser({ name: 'SV', email: 'sv@test.vn', role: 'SV' });
 
     const wsRes = await ctx.api('/api/workshops', {
       method: 'POST',
@@ -524,15 +545,17 @@ describe('Hệ thống điều phối đăng ký Workshop (PRD & Design Spec)', 
   });
 
   it('LN3 (F05, F06, F12, F13, F14): Hủy chỗ, mời FIFO, chọn lại ghế khi xác nhận, hết hạn tự động', async () => {
-    const btc = ctx.createUser({ name: 'BTC', email: 'btc@test.vn', role: 'BTC' });
-    const holders = Array.from({ length: 20 }, (_, i) =>
-      ctx.createUser({ name: `Holder ${i + 1}`, email: `h${i + 1}@test.vn` })
+    const btc = await ctx.createUser({ name: 'BTC', email: 'btc@test.vn', role: 'BTC' });
+    const holders = await Promise.all(
+      Array.from({ length: 20 }, (_, i) =>
+        ctx.createUser({ name: `Holder ${i + 1}`, email: `h${i + 1}@test.vn` })
+      )
     );
-    const sv2 = ctx.createUser({ name: 'SV 2', email: 'sv2@test.vn' });
-    const sv3 = ctx.createUser({ name: 'SV 3', email: 'sv3@test.vn' });
-    const sv4 = ctx.createUser({ name: 'SV 4', email: 'sv4@test.vn' });
-    const sv5 = ctx.createUser({ name: 'SV 5', email: 'sv5@test.vn' });
-    const sv6 = ctx.createUser({ name: 'SV 6', email: 'sv6@test.vn' });
+    const sv2 = await ctx.createUser({ name: 'SV 2', email: 'sv2@test.vn' });
+    const sv3 = await ctx.createUser({ name: 'SV 3', email: 'sv3@test.vn' });
+    const sv4 = await ctx.createUser({ name: 'SV 4', email: 'sv4@test.vn' });
+    const sv5 = await ctx.createUser({ name: 'SV 5', email: 'sv5@test.vn' });
+    const sv6 = await ctx.createUser({ name: 'SV 6', email: 'sv6@test.vn' });
 
     const wsRes = await ctx.api('/api/workshops', {
       method: 'POST',
@@ -645,11 +668,13 @@ describe('Hệ thống điều phối đăng ký Workshop (PRD & Design Spec)', 
   });
 
   it('F09, F14, BR07, BR08: Đổi lịch, chặn giảm sức chứa dưới 20 hoặc dưới số người giữ chỗ, tăng sức chứa tự mời', async () => {
-    const btc = ctx.createUser({ name: 'BTC', email: 'btc@test.vn', role: 'BTC' });
-    const svList = Array.from({ length: 22 }, (_, i) =>
-      ctx.createUser({ name: `SV ${i + 1}`, email: `svl${i + 1}@test.vn` })
+    const btc = await ctx.createUser({ name: 'BTC', email: 'btc@test.vn', role: 'BTC' });
+    const svList = await Promise.all(
+      Array.from({ length: 22 }, (_, i) =>
+        ctx.createUser({ name: `SV ${i + 1}`, email: `svl${i + 1}@test.vn` })
+      )
     );
-    const svOtherB = ctx.createUser({ name: 'SV Ca B', email: 'svcb@test.vn' });
+    const svOtherB = await ctx.createUser({ name: 'SV Ca B', email: 'svcb@test.vn' });
 
     const wsRes = await ctx.api('/api/workshops', {
       method: 'POST',
@@ -735,9 +760,9 @@ describe('Hệ thống điều phối đăng ký Workshop (PRD & Design Spec)', 
   });
 
   it('Spec §6 & §7.7 (R8): Chặn xóa workshop/ca Đang diễn ra (409) và chỉ mở điểm danh từ Đang diễn ra trở đi (409 trước giờ)', async () => {
-    const btc = ctx.createUser({ name: 'BTC', email: 'btc@test.vn', role: 'BTC' });
-    const sv1 = ctx.createUser({ name: 'SV 1', email: 'sv1@test.vn' });
-    const sv2 = ctx.createUser({ name: 'SV 2', email: 'sv2@test.vn' });
+    const btc = await ctx.createUser({ name: 'BTC', email: 'btc@test.vn', role: 'BTC' });
+    const sv1 = await ctx.createUser({ name: 'SV 1', email: 'sv1@test.vn' });
+    const sv2 = await ctx.createUser({ name: 'SV 2', email: 'sv2@test.vn' });
 
     const wsRes = await ctx.api('/api/workshops', {
       method: 'POST',
@@ -896,7 +921,7 @@ describe('Hệ thống điều phối đăng ký Workshop (PRD & Design Spec)', 
     assert.equal(okReg.data.user.email, 'an.nguyen@student.edu.vn');
 
     // 6. BTC tạo workshop với tên vô nghĩa ('dsds') / diễn giả vô nghĩa ('sds') / sức chứa > 500 -> 400
-    const btc = ctx.createUser({ name: 'BTC', email: 'btcval@test.vn', role: 'BTC' });
+    const btc = await ctx.createUser({ name: 'BTC', email: 'btcval@test.vn', role: 'BTC' });
     const badTitle = await ctx.api('/api/workshops', {
       method: 'POST',
       token: btc.token,
@@ -946,8 +971,8 @@ describe('Hệ thống điều phối đăng ký Workshop (PRD & Design Spec)', 
   });
 
   it('Gửi lời mời tham dự bằng email & đề xuất nhanh sinh viên khi nhập', async () => {
-    const btc = ctx.createUser({ name: 'BTC', email: 'btc@test.vn', role: 'BTC' });
-    const sv1 = ctx.createUser({
+    const btc = await ctx.createUser({ name: 'BTC', email: 'btc@test.vn', role: 'BTC' });
+    const sv1 = await ctx.createUser({
       name: 'Trần Minh Khang',
       email: 'khangtm@student.edu.vn',
       code: 'SE180001',
@@ -1040,13 +1065,13 @@ describe('Hệ thống điều phối đăng ký Workshop (PRD & Design Spec)', 
   });
 
   it('BTC chọn ghế mời cụ thể, thu hồi / gửi lại lời mời & nhận thông báo xác nhận/từ chối', async () => {
-    const btc = ctx.createUser({ name: 'BTC Seat', email: 'btcseat@test.vn', role: 'BTC' });
-    const sv1 = ctx.createUser({
+    const btc = await ctx.createUser({ name: 'BTC Seat', email: 'btcseat@test.vn', role: 'BTC' });
+    const sv1 = await ctx.createUser({
       name: 'Phạm Hoàng Nam',
       email: 'namph@student.edu.vn',
       code: 'SE180011',
     });
-    const sv2 = ctx.createUser({
+    const sv2 = await ctx.createUser({
       name: 'Đỗ Thúy Hằng',
       email: 'hangdt@student.edu.vn',
       code: 'SE180012',
